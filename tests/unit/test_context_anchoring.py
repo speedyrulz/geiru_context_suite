@@ -1,0 +1,229 @@
+"""Geiru Context (previous shot's tail -> this shot's head) and Geiru Anchoring (a source's head -> this tail).
+
+Synthetic AV latents: 243-frame clips = 72 video latents and 405 audio steps. Each video latent holds its own index
+as a value (plus an offset per clip), each audio step its own index, so the copied ranges can be read back.
+"""
+import pytest
+import torch
+
+from _harness import av_latent, load, split
+
+nodes = load("nodes")
+
+T, A = 72, 405            # 243 frames
+PREV = 1000.0             # the previous / next shot's values are offset by this
+
+
+def ctx(latent, prev, **kw):
+    args = dict(head_frames=39, drop_last=17, drop_first=0, hold_audio=True, first_shot=1, audio_drop_last=0,
+                audio_feather_ticks=0, degradation_protection=True, shot_number=2, previous_shot=prev)
+    args.update(kw)
+    return nodes.H3ClownContextExperimental().anchor(latent, **args)[0]
+
+
+def anc(latent, src, **kw):
+    args = dict(tail_frames=39, drop_last=17, drop_first=0, hold_audio=True, audio_drop_first=0,
+                audio_feather_ticks=0, next_shot=src, first_shot=1, shot_number=2)
+    args.update(kw)
+    return nodes.H3BlockTailAnchorExperimental().anchor(latent, **args)[0]
+
+
+def video_index(v):
+    return v[0, 0, :, 0, 0].tolist()
+
+
+def held_latents(mask):
+    return [t for t in range(mask.shape[2]) if float(mask[:, :, t].max()) == 0.0]
+
+
+@pytest.fixture
+def shots():
+    return av_latent(T, A), av_latent(T, A, video_offset=PREV, audio_offset=PREV)
+
+
+# ---------------------------------------------------------------- Geiru Context
+
+def test_context_39_drop_last_17(shots):
+    """The recommended setup (39 / drop_last 17 / drop_first 0): latents 0..6 <- previous 60..66, 65 audio steps."""
+    lat, prev = shots
+    out = ctx(lat, prev)
+    v, a = split(out)
+    vm, am = split(out, "noise_mask")
+    assert video_index(v)[:7] == [PREV + i for i in range(60, 67)]
+    assert video_index(v)[7:] == list(range(7, T))
+    assert held_latents(vm) == list(range(0, 7))
+    assert a[0, 0, 0, :65].tolist() == [PREV + i for i in range(340, 405)]
+    assert a[0, 0, 0, 65:].tolist() == list(range(65, A))
+    assert am[0, 0, 0, :65].eq(0).all() and am[0, 0, 0, 65:].eq(1).all()
+    assert out["geiru_held"] is True and out["geiru_protection"] is True
+
+
+def test_context_39_drop_first_17(shots):
+    """The node's current default (drop_first 17): latents 5..11 <- previous 65..71."""
+    lat, prev = shots
+    out = ctx(lat, prev, drop_last=0, drop_first=17)
+    v, _ = split(out)
+    vm, am = split(out, "noise_mask")
+    assert held_latents(vm) == list(range(5, 12))
+    assert video_index(v)[5:12] == [PREV + i for i in range(65, 72)]
+    assert video_index(v)[:5] == list(range(5))
+    assert am[0, 0, 0, :65].eq(0).all()          # audio is held for the whole overlap regardless
+
+
+def test_context_whole_overlap(shots):
+    lat, prev = shots
+    out = ctx(lat, prev, drop_last=0, drop_first=0)
+    assert held_latents(split(out, "noise_mask")[0]) == list(range(12))
+    assert video_index(split(out)[0])[:12] == [PREV + i for i in range(60, 72)]
+
+
+def test_context_audio_drop_last_and_feather(shots):
+    lat, prev = shots
+    out = ctx(lat, prev, audio_drop_last=6, audio_feather_ticks=8)
+    _, am = split(out, "noise_mask")
+    held = 65 - 10                               # 6 frames = 10 audio steps
+    row = am[0, 0, 0]
+    assert row[:held - 8].eq(0).all()
+    ramp = row[held - 8:held].tolist()
+    assert ramp == sorted(ramp) and 0 < ramp[0] < ramp[-1] < 1
+    assert row[held:].eq(1).all()
+    assert split(out)[1][0, 0, 0, held - 1].item() == PREV + 340 + held - 1
+
+
+def test_context_hold_audio_off(shots):
+    lat, prev = shots
+    out = ctx(lat, prev, hold_audio=False)
+    a = split(out)[1]
+    am = split(out, "noise_mask")[1]
+    assert a[0, 0, 0].tolist() == list(range(A)) and am.eq(1).all()
+
+
+def test_context_first_shot_passes_through(shots):
+    lat, prev = shots
+    out = ctx(lat, prev, shot_number=1)
+    assert out["samples"] is lat["samples"]
+    assert out["geiru_held"] is False
+
+
+def test_context_no_previous_passes_through(shots):
+    lat, _ = shots
+    out = ctx(lat, None)
+    assert out["samples"] is lat["samples"] and out["geiru_held"] is False
+
+
+def test_context_protection_flag(shots, capsys):
+    lat, prev = shots
+    out = ctx(lat, prev, degradation_protection=False)
+    assert out["geiru_protection"] is False
+    assert "degradation protection off" in capsys.readouterr().out
+
+
+def test_context_does_not_modify_inputs(shots):
+    lat, prev = shots
+    before = [p.clone() for p in split(lat)]
+    ctx(lat, prev)
+    assert all(torch.equal(x, y) for x, y in zip(before, split(lat)))
+
+
+def test_context_list_inputs_and_video_only(shots):
+    _, prev = shots
+    lat = av_latent(T, A, packed=False)                          # list form
+    out = ctx(lat, {"samples": split(prev)})
+    assert video_index(split(out)[0])[:7] == [PREV + i for i in range(60, 67)]
+    vonly = {"samples": split(av_latent(T, A))[0]}               # no audio stream
+    out = ctx(vonly, prev)
+    assert torch.is_tensor(out["samples"]) and torch.is_tensor(out["noise_mask"])
+    assert held_latents(out["noise_mask"]) == list(range(7))
+
+
+def test_context_keeps_existing_mask(shots):
+    lat, prev = shots
+    v, a = split(lat)
+    from comfy.nested_tensor import NestedTensor
+    lat = dict(lat, noise_mask=NestedTensor((torch.full_like(v, 0.5), torch.ones_like(a))))
+    vm = split(ctx(lat, prev), "noise_mask")[0]
+    assert vm[:, :, :7].eq(0).all() and vm[:, :, 7:].eq(0.5).all()
+
+
+def test_context_shorter_previous_clip():
+    """Previous clip of 124 frames (37 latents, 207 audio steps): its last 39 frames are latents 25..36."""
+    lat = av_latent(T, A)
+    prev = av_latent(37, 207, video_offset=PREV, audio_offset=PREV)
+    out = ctx(lat, prev)
+    assert video_index(split(out)[0])[:7] == [PREV + i for i in range(25, 32)]
+    assert split(out)[1][0, 0, 0, 0].item() == PREV + nodes._audio_steps(124 - 39)
+
+
+def test_context_mismatched_resolution(shots):
+    lat, _ = shots
+    bad = {"samples": [torch.zeros(1, 24, T, 8, 8), torch.zeros(1, 8, 2, A)]}
+    with pytest.raises(ValueError, match="same model and resolution"):
+        ctx(lat, bad)
+
+
+def test_context_lazy_status():
+    n = nodes.H3ClownContextExperimental()
+    assert n.check_lazy_status(first_shot=1, shot_number=1) == []
+    assert n.check_lazy_status(first_shot=1, shot_number=2) == ["previous_shot"]
+    assert n.check_lazy_status(first_shot=1, shot_number=None) == ["previous_shot"]
+    assert n.check_lazy_status(first_shot=1, shot_number=2, previous_shot={"samples": 1}) == []
+
+
+def test_context_widget_order():
+    """Saved workflows store widget values by position: the order must not change."""
+    req = list(nodes.H3ClownContextExperimental.INPUT_TYPES()["required"])
+    assert req == ["latent", "head_frames", "drop_last", "drop_first", "hold_audio", "first_shot", "audio_drop_last",
+                   "audio_feather_ticks", "degradation_protection"]
+    req = list(nodes.H3BlockTailAnchorExperimental.INPUT_TYPES()["required"])
+    assert req == ["latent", "tail_frames", "drop_last", "drop_first", "hold_audio", "audio_drop_first",
+                   "audio_feather_ticks", "first_shot"]
+
+
+# ---------------------------------------------------------------- Geiru Anchoring
+
+def test_anchoring_defaults_drop_last_17(shots):
+    """39 / drop_last 17: this shot's latents 60..66 <- source 0..6; audio: the last 65 steps <- source 0..64."""
+    lat, src = shots
+    out = anc(lat, src)
+    v, a = split(out)
+    vm, am = split(out, "noise_mask")
+    assert held_latents(vm) == list(range(60, 67))
+    assert video_index(v)[60:67] == [PREV + i for i in range(7)]
+    assert a[0, 0, 0, 340:].tolist() == [PREV + i for i in range(65)]
+    assert am[0, 0, 0, 340:].eq(0).all() and am[0, 0, 0, :340].eq(1).all()
+    assert out["geiru_anchored"] is True
+
+
+def test_anchoring_drop_first_17(shots):
+    lat, src = shots
+    out = anc(lat, src, drop_last=0, drop_first=17)
+    v, _ = split(out)
+    assert held_latents(split(out, "noise_mask")[0]) == list(range(65, 72))
+    assert video_index(v)[65:72] == [PREV + i for i in range(5, 12)]
+
+
+def test_anchoring_audio_drop_first_and_feather(shots):
+    lat, src = shots
+    out = anc(lat, src, audio_drop_first=6, audio_feather_ticks=4)
+    a = split(out)[1]
+    am = split(out, "noise_mask")[1][0, 0, 0]
+    held = 65 - 10
+    assert am[:A - held].eq(1).all()
+    ramp = am[A - held:A - held + 4].tolist()
+    assert ramp == sorted(ramp, reverse=True) and 0 < ramp[-1] < ramp[0] < 1
+    assert am[A - held + 4:].eq(0).all()
+    assert a[0, 0, 0, A - 1].item() == PREV + 64
+
+
+def test_anchoring_first_shot_and_missing_source(shots):
+    lat, src = shots
+    out = anc(lat, src, shot_number=1)
+    assert out["samples"] is lat["samples"] and "geiru_anchored" not in out
+    out = anc(lat, None, shot_number=None)
+    assert out["samples"] is lat["samples"]
+
+
+def test_anchoring_lazy_status():
+    n = nodes.H3BlockTailAnchorExperimental()
+    assert n.check_lazy_status(first_shot=1, shot_number=1) == []
+    assert n.check_lazy_status(first_shot=1, shot_number=None) == ["next_shot"]

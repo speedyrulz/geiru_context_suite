@@ -1,0 +1,290 @@
+"""Geiru Hybrid Windows helpers (fades, noise ramp, seeds, run fingerprint, crash protection) and Geiru Window
+Director's run folder, previews and routes."""
+import json
+import math
+import os
+import types
+
+import pytest
+import torch
+
+from _harness import FakeRequest, SERVER, call, load, make_patcher, route
+
+hw = load("clown_hybrid_windows")
+wd = load("window_director")
+hka = load("hybrid_keystone_attention")
+ka = load("keystone_attention")
+
+
+# ---------------------------------------------------------------- blocks
+
+@pytest.mark.parametrize("mod", [ka, hka])
+def test_parse_blocks_and_ranges(mod):
+    assert mod.parse_blocks(mod.LIGHTING_BLOCKS) == [31, 32, 33, 36, 37, 38, 39, 40, 41, 42, 43, 44, 47]
+    assert mod.parse_blocks("31,32,33") == [31, 32, 33]
+    assert mod.parse_blocks(" 31 - 33 ,47;5 5") == [5, 31, 32, 33, 47]
+    assert mod.parse_blocks("33-31") == [31, 32, 33]
+    assert mod.parse_blocks("") == [] and mod.parse_blocks(None) == []
+    with pytest.raises(ValueError, match="can't read 'x'"):
+        mod.parse_blocks("1, x")
+    assert mod._ranges(mod.parse_blocks(mod.LIGHTING_BLOCKS)) == mod.LIGHTING_BLOCKS
+    assert mod._ranges([]) == ""
+    assert mod._ranges([4]) == "4"
+
+
+@pytest.mark.parametrize("mod", [ka, hka])
+def test_held_video_latents(mod):
+    m = torch.ones(1, 1, 4, 2, 2)
+    m[:, :, 1] = 0
+    m[:, :, 2] = 0.3
+    assert mod._held_video_latents(None, 4) is None
+    assert mod._held_video_latents(m, 4)[:, 0, 0].tolist() == [False, True, True, False]
+    assert mod._held_video_latents(m[:, :, :3], 4)[:, 0, 0].tolist() == [False, True, True, True]   # tacked-on back
+    assert mod._held_video_latents(m, 6) is None
+    assert mod._held_video_latents(torch.ones(1, 1, 4), 4) is None
+
+
+# ---------------------------------------------------------------- fades and the context noise ramp
+
+def test_fade_weight():
+    assert hw._fade_weight(0, 1, "linear") == 0.0
+    assert [hw._fade_weight(j, 5, "linear") for j in range(5)] == [1.0, 0.75, 0.5, 0.25, 0.0]
+    assert [hw._fade_weight(j, 5, "ease") for j in range(5)] == [1.0, 0.5625, 0.25, 0.0625, 0.0]
+    assert [hw._fade_weight(j, 7, "ethanfel") for j in range(7)] == [1.0, 1.0, 1.0, 0.75, 0.5, 0.25, 0.0]
+
+
+def test_noise_ramp():
+    mask = torch.zeros(1, 1, 20, 1, 1)
+    out = hw._noise_ramp(mask, pinned=[0, 1, 2, 3, 4, 15, 16], new=list(range(5, 15)), strength=0.8, dim=2)
+    assert out == [(0, 0.8), (1, 0.6), (2, 0.4), (3, 0.2)]
+    assert mask[0, 0, :, 0, 0].tolist()[:6] == pytest.approx([0.8, 0.6, 0.4, 0.2, 0.0, 0.0])
+    assert mask[0, 0, 15:, 0, 0].eq(0).all()                    # pinned after the join: untouched
+    assert hw._noise_ramp(mask, [], [1], 1.0, 2) == []
+    assert hw._noise_ramp(mask, [5, 6], [0, 1], 1.0, 2) == []   # nothing pinned before the new latents
+
+
+def test_ratio_fn():
+    ramp = [(0, 1.0), (1, 0.5)]
+    shape = (1, 1, 4)
+    calls = []
+
+    def prev(sigma, mask, extra):
+        calls.append(1)
+        return mask
+
+    fn = hw._ratio_fn(prev, ramp, 2, lambda m: [m.clone()], lambda p: p[0], shape)
+    sigmas = torch.tensor([1.0, 0.5, 0.25, 0.0])
+    out = fn(torch.tensor([0.5]), torch.ones(shape), {"sigmas": sigmas})
+    assert out[0, 0].tolist() == [0.5, 0.25, 1.0, 1.0]           # x next / current sigma = 0.5
+    assert fn(torch.tensor([0.25]), torch.ones(shape), {"sigmas": sigmas})[0, 0, :2].tolist() == [0.0, 0.0]
+    assert torch.equal(fn(torch.tensor([0.5]), torch.ones(1, 1, 5), {"sigmas": sigmas}), torch.ones(1, 1, 5))
+    assert torch.equal(fn(torch.tensor([0.5]), torch.ones(shape), {}), torch.ones(shape))
+    assert len(calls) == 4
+
+
+def test_pass_args():
+    args = {"seed": 10, "model_options": {}}
+    assert hw._pass_args(args, 0) is args
+    assert hw._pass_args({"x": 1}, 3) == {"x": 1}
+    second = hw._pass_args(args, 2)
+    assert second["seed"] == 10 + 2 * 7919 and args["seed"] == 10
+    assert hw._pass_args({"seed": 2 ** 63 - 1}, 1)["seed"] == (2 ** 63 - 1 + 7919) % 2 ** 63
+
+
+def test_video_latent_t_and_ix():
+    assert [hw._video_latent_t(f) for f in (5, 22, 39, 243)] == [2, 7, 12, 72]
+    assert hw._ix(2, [3, 4]) == (slice(None), slice(None), [3, 4])
+
+
+# ---------------------------------------------------------------- run fingerprint and crash protection
+
+def _handler(**kw):
+    h = dict(cond_sig=[["c", [1], 1.0, 1.0, [1.0]]], detail_swap=True, back_capstone=False, finished_handoff=False,
+             context_noise=0.0, context_noise_fade="linear", keystone_step=0)
+    h.update(kw)
+    return types.SimpleNamespace(**h)
+
+
+def test_cond_sig():
+    import comfy.conds
+    a = torch.arange(200, dtype=torch.float32).view(2, 100)
+    conds = [[{"model_conds": {"c_crossattn": comfy.conds.CONDRegular(a)}}]]
+    sig = hw._cond_sig(conds)
+    assert sig[0][0] == "c_crossattn" and sig[0][1] == [2, 100]
+    assert sig[0][2] == pytest.approx(float(a.sum()))
+    assert len(sig[0][4]) == 64
+    assert hw._cond_sig([[{"model_conds": {"c_crossattn": comfy.conds.CONDRegular(a + 1)}}]]) != sig
+    assert hw._cond_sig(None) == [] and hw._cond_sig([[]]) == []
+
+
+def test_run_id():
+    shapes = [torch.Size([1, 24, 72, 4, 6]), torch.Size([1, 8, 2, 405])]
+    sig = torch.linspace(1, 0, 9)
+    rid = hw._run_id({"seed": 5}, shapes, sig, [[0, 1, 2]], 3, _handler())
+    json.dumps(rid)                                              # stored as plain data
+    assert rid == hw._run_id({"seed": 5}, shapes, sig.clone(), [[0, 1, 2]], 3, _handler())
+    assert "keystone_step" not in rid
+    assert hw._run_id({"seed": 5}, shapes, sig, [[0, 1, 2]], 3, _handler(keystone_step=2))["keystone_step"] == 2
+    for changed in (hw._run_id({"seed": 6}, shapes, sig, [[0, 1, 2]], 3, _handler()),
+                    hw._run_id({"seed": 5}, shapes, sig[1:], [[0, 1, 2]], 3, _handler()),
+                    hw._run_id({"seed": 5}, shapes, sig, [[0, 1]], 3, _handler()),
+                    hw._run_id({"seed": 5}, shapes, sig, [[0, 1, 2]], 3, _handler(context_noise=0.5))):
+        assert changed != rid
+
+
+def test_crash_progress_round_trip(out_dirs):
+    out, _ = out_dirs
+    rid = {"seed": 1}
+    path = hw._save_progress(rid, done=torch.ones(2), windows=[1, 2])
+    assert path == os.path.join(str(out), hw.PROGRESS_DIR, hw.PROGRESS_FILE)
+    data = hw._load_progress(rid)
+    assert data["windows"] == [1, 2] and torch.equal(data["done"], torch.ones(2))
+    assert hw._load_progress({"seed": 2}) is None
+    with open(path, "wb") as f:
+        f.write(b"not a checkpoint")
+    assert hw._load_progress(rid) is None
+    hw._clear_progress()
+    assert not os.path.exists(path)
+    assert hw._load_progress(rid) is None
+
+
+def test_with_room_retries_once_on_oom(monkeypatch):
+    import comfy.model_management as mm
+    tries = []
+
+    def fn():
+        tries.append(1)
+        if len(tries) == 1:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+        return "ok"
+
+    monkeypatch.setattr(mm, "free_memory", lambda *a, **k: [])
+    assert hw._with_room(fn) == "ok" and len(tries) == 2
+    with pytest.raises(KeyError):
+        hw._with_room(lambda: {}["x"])
+
+
+def test_hybrid_windows_inputs():
+    req = hw.H3ClownHybridWindows.INPUT_TYPES()["required"]
+    assert "fuse_method" in req
+    import comfy.context_windows as cw
+    assert req["fuse_method"][1]["default"] == cw.ContextFuseMethods.PYRAMID
+
+
+# ---------------------------------------------------------------- Window Director: run folder
+
+@pytest.mark.parametrize("name, safe", [("take1", "take1"), ("take 1", "take_1"), ("../../etc", "etc"),
+                                        ("..", "run"), ("", "run"), (None, "run"), ("a/b\\c", "a_b_c"),
+                                        ("été", "été")])
+def test_safe_name(name, safe):
+    assert wd._safe_name(name) == safe
+
+
+def test_run_dir_stays_in_output(out_dirs):
+    out, _ = out_dirs
+    d = wd._run_dir("../../escape")
+    assert os.path.realpath(d).startswith(os.path.realpath(out) + os.sep)
+    assert os.path.isdir(d)
+    assert not os.path.exists(wd._run_dir("other", make=False))
+
+
+def test_meta_round_trip(tmp_path):
+    assert wd._read_meta(str(tmp_path)) is None
+    wd._write_meta(str(tmp_path), {"total": 3})
+    assert wd._read_meta(str(tmp_path)) == {"total": 3}
+    (tmp_path / "run.json").write_text("{broken")
+    assert wd._read_meta(str(tmp_path)) is None
+
+
+def test_drop_from(tmp_path):
+    names = ["window_001.pt", "window_002.pt", "window_002_thumb.png", "window_003_thumb.webp", "window_003.pt",
+             "window_abc.pt", "run.json", "other.txt"]
+    for n in names:
+        (tmp_path / n).write_bytes(b"x")
+    wd._drop_from(str(tmp_path), 2)
+    assert sorted(os.listdir(tmp_path)) == ["other.txt", "run.json", "window_001.pt", "window_abc.pt"]
+
+
+def test_wipe(tmp_path):
+    d = tmp_path / "run"
+    d.mkdir()
+    (d / "window_001.pt").write_bytes(b"x")
+    wd._wipe(str(d))
+    assert d.is_dir() and os.listdir(d) == []
+
+
+def test_thumbs_and_status(out_dirs):
+    d = wd._run_dir("take1")
+    wd._save_thumb(d, 3, torch.randn(1, 24, 5, 4, 6))
+    from PIL import Image
+    png = Image.open(os.path.join(d, "window_003_thumb.png"))
+    assert png.size == (256, round(256 * 4 / 6))
+    webp = Image.open(os.path.join(d, "window_003_thumb.webp"))
+    assert getattr(webp, "n_frames", 1) == 5
+    assert list(wd._thumbs(d)) == ["3"]
+    meta = {"total": 4, "approved": 2, "pending": 3, "sig": {"shapes": [[1, 24, 72, 4, 6]]}}
+    st = wd._status(meta, "take1", "hi")
+    assert st == {"run": "take1", "total": 4, "approved": 2, "pending": 3, "all_made": False, "blended": False,
+                  "joined": False, "msg": "hi", "thumbs": wd._thumbs(d), "aspect": 1.5}
+    assert wd._status({"total": 2, "approved": 2}, "take1")["all_made"] is True
+    assert wd._status(None, "new")["total"] == 0
+
+
+def test_save_thumb_never_raises(tmp_path):
+    wd._save_thumb(str(tmp_path), 1, None)
+    wd._save_thumb(str(tmp_path), 1, torch.zeros(1, 24, 0, 4, 4))
+    wd._save_thumb(str(tmp_path / "missing" / "dir"), 1, torch.zeros(1, 24, 2, 4, 4))
+    assert os.listdir(tmp_path) == []
+
+
+def test_send_status_event():
+    wd._send({"run": "x"})
+    assert SERVER.sent == [(wd.EVENT, {"run": "x"})]
+
+
+# ---------------------------------------------------------------- Window Director: routes and node
+
+def test_status_route(out_dirs):
+    d = wd._run_dir("take1")
+    wd._write_meta(d, {"total": 2, "approved": 1})
+    status, body = call(route("GET", "/geiru_window_director/status"), FakeRequest("GET", query={"run": "take1"}))
+    assert status == 200 and body["total"] == 2 and body["approved"] == 1
+    status, body = call(route("GET", "/geiru_window_director/status"), FakeRequest("GET", query={"run": "nope"}))
+    assert body["total"] == 0
+
+
+def test_thumb_route(out_dirs):
+    d = wd._run_dir("take1")
+    wd._save_thumb(d, 1, torch.randn(1, 24, 2, 4, 4))
+    get = route("GET", "/geiru_window_director/thumb")
+    assert call(get, FakeRequest("GET", query={"run": "take1", "t": "0"}))[0] == 400
+    assert call(get, FakeRequest("GET", query={"run": "take1", "t": "x"}))[0] == 400
+    assert call(get, FakeRequest("GET", query={"run": "take1", "t": "1", "kind": "gif"}))[0] == 400
+    assert call(get, FakeRequest("GET", query={"run": "take1", "t": "2"}))[0] == 404
+    assert call(get, FakeRequest("GET", query={"run": "take1", "t": "1", "kind": "webp"}))[0] == 200
+
+
+def test_reset_route(out_dirs):
+    d = wd._run_dir("take1")
+    wd._write_meta(d, {"total": 2})
+    post = route("POST", "/geiru_window_director/reset")
+    status, body = call(post, FakeRequest("POST", body={"run": "take1"}))
+    assert status == 200 and body["total"] == 0 and "run cleared" in body["msg"]
+    assert not os.path.exists(d)
+    status, body = call(post, FakeRequest("POST", body=ValueError("bad json")))
+    assert status == 200 and body["run"] == "take1"
+
+
+def test_director_node_needs_hybrid_windows():
+    with pytest.raises(RuntimeError, match="plug the model from Geiru Hybrid Windows"):
+        wd.GeiruWindowDirector().patch(make_patcher())
+    m = make_patcher()
+    h = hw.ClownContextHandler.__new__(hw.ClownContextHandler)
+    h.switch_step = 6
+    m.model_options["context_handler"] = h
+    (m2,) = wd.GeiruWindowDirector().patch(m, "take2", 3, True, False, False, "bogus", "rewind")
+    assert m2.model_options["geiru_window_director"] == {
+        "run_name": "take2", "window": 3, "new_seed": True, "action": "rewind", "preview": wd.PREVIEWS[0],
+        "bypass_blend": False, "keep_late_steps": False}
+    assert "geiru_window_director" not in m.model_options
+    assert math.isnan(wd.GeiruWindowDirector.IS_CHANGED())
