@@ -16,7 +16,6 @@ held latents' mask values on a ramp. After sampling, the real held latents are p
 Wire it after Geiru Context (and before Geiru Keystone, which keeps latent 0 clean and locked), and plug the model
 through so the real latents can be put back. Geiru Context's degradation_protection switch turns it on and off.
 """
-import torch
 
 from .nodes import _split, _carry_masks, _pack, NestedTensor
 from .clown_keyframe import _add_restore

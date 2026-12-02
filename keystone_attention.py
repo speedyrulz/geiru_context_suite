@@ -298,7 +298,6 @@ class GeiruKeystoneAttention:
         if not chosen:
             print(f"[{WHO}] no blocks given - passing through")
             return (model,)
-        block_set = frozenset(chosen)
         print(f"[{WHO}] balance x{float(balance):g} on {len(chosen)} blocks ({block_mode}): {_ranges(chosen)}"
               f"{', taken from the whole pie' if whole else ''}")
 
@@ -672,7 +671,7 @@ class GeiruKeystoneAttention:
                 hd = self.head_dim
 
                 def run(a, b):
-                    return balanced(q[:, a:b], k[:, a:b], v[:, a:b], ki, ci, blk, route, own,
+                    return balanced(q[:, a:b], k[:, a:b], v[:, a:b], ki, ci, blk, route, own,  # noqa: F821 (runs before the del below)
                                     into=out[:, a * hd:b * hd])
 
                 def put(a, b, o):
