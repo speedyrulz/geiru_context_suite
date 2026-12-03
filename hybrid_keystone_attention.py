@@ -595,7 +595,7 @@ def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chu
             hd = self.head_dim
 
             def run(a, b):
-                return balanced(q[:, a:b], k[:, a:b], v[:, a:b], ki, ci, blk, route, own,
+                return balanced(q[:, a:b], k[:, a:b], v[:, a:b], ki, ci, blk, route, own,  # noqa: F821 (runs before the del below)
                                 into=out[:, a * hd:b * hd])
 
             def put(a, b, o):

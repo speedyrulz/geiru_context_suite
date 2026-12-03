@@ -1,0 +1,7 @@
+# Test dependencies. PyTorch is installed separately (the CPU build is enough):
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+numpy
+pillow
+safetensors
+aiohttp
+pytest>=8

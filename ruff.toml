@@ -1,0 +1,8 @@
+# Lint settings for the Geiru Context Suite. Phase 0 starts with the pyflakes rules (undefined names, unused
+# imports and variables); more rule sets can be switched on later, one at a time.
+target-version = "py310"
+line-length = 120
+extend-exclude = ["example_workflows", "media", "web"]
+
+[lint]
+select = ["F"]

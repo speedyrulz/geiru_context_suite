@@ -609,7 +609,7 @@ class H3ClownShotCounter:
 
     @staticmethod
     def _saved_shot(latent_prefix):
-        import re, folder_paths
+        import folder_paths
         out_dir = os.path.abspath(folder_paths.get_output_directory())
         full = os.path.abspath(os.path.join(out_dir, str(latent_prefix).strip()))
         if not full.startswith(out_dir):
@@ -624,7 +624,7 @@ class H3ClownShotCounter:
     @staticmethod
     def _auto_mode_only(latent_prefix):
         """True if the folder only has auto-mode saves (name_00001_.safetensors), which the count ignores."""
-        import re, folder_paths
+        import folder_paths
         out_dir = os.path.abspath(folder_paths.get_output_directory())
         full = os.path.abspath(os.path.join(out_dir, str(latent_prefix).strip()))
         folder, name = os.path.dirname(full), os.path.basename(full)
