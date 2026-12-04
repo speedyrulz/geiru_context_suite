@@ -25,12 +25,9 @@ H3 builds them (norms, rope) also shows up as a failure. Against a real ComfyUI 
 
 ### Known bugs
 
-A bug from the plan that isn't fixed yet can have a test marked `xfail(strict=True)`:
-
-- **B8**: `test_counter_sibling_folder_escape` (Shot Counter's folder check).
-
-It shows as `xfailed` until then. Because they are strict, the run fails with `XPASS` once the bug is fixed. That is
-the reminder to remove the marker in the same commit as the fix.
+A known bug that isn't fixed yet can get a test marked `xfail(strict=True)`. It shows as `xfailed` until then.
+Because the marker is strict, the run fails with `XPASS` once the bug is fixed. That is the reminder to remove the
+marker in the same commit as the fix. (None are open now: B1 and B8 had them until 1.1.25.)
 
 ## Two modes
 

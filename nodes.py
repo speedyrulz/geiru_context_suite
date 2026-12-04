@@ -613,15 +613,23 @@ class H3ClownShotCounter:
         }
 
     @staticmethod
-    def _saved_shot(latent_prefix):
+    def _prefix_parts(latent_prefix):
+        """(folder, name) a Save Latent filename_prefix writes to, or None if it isn't inside the output folder.
+        Uses Load Latent's check (real paths, and a separator after the folder name, so ../output_x is outside)."""
         import folder_paths
-        out_dir = os.path.abspath(folder_paths.get_output_directory())
-        full = os.path.abspath(os.path.join(out_dir, str(latent_prefix).strip()))
-        if not full.startswith(out_dir):
+        from .geiru_latent_io import _under_root
+        root = folder_paths.get_output_directory()
+        full = _under_root(root, str(latent_prefix or "").strip())
+        if not full or full == os.path.realpath(root):
+            return None
+        return os.path.dirname(full), os.path.basename(full)
+
+    @staticmethod
+    def _saved_shot(latent_prefix):
+        parts = H3ClownShotCounter._prefix_parts(latent_prefix)
+        if parts is None or not os.path.isdir(parts[0]):
             return 0
-        folder, name = os.path.dirname(full), os.path.basename(full)
-        if not os.path.isdir(folder):
-            return 0
+        folder, name = parts
         pat = re.compile(re.escape(name) + r"_(\d{5})\.safetensors$")
         nums = [int(m.group(1)) for f in os.listdir(folder) for m in [pat.match(f)] if m]
         return max(nums) if nums else 0
@@ -629,12 +637,10 @@ class H3ClownShotCounter:
     @staticmethod
     def _auto_mode_only(latent_prefix):
         """True if the folder only has auto-mode saves (name_00001_.safetensors), which the count ignores."""
-        import folder_paths
-        out_dir = os.path.abspath(folder_paths.get_output_directory())
-        full = os.path.abspath(os.path.join(out_dir, str(latent_prefix).strip()))
-        folder, name = os.path.dirname(full), os.path.basename(full)
-        if not full.startswith(out_dir) or not os.path.isdir(folder):
+        parts = H3ClownShotCounter._prefix_parts(latent_prefix)
+        if parts is None or not os.path.isdir(parts[0]):
             return False
+        folder, name = parts
         auto = re.compile(re.escape(name) + r"_\d{5}_\.safetensors$")
         return any(auto.match(f) for f in os.listdir(folder))
 

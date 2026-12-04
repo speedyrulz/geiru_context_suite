@@ -228,8 +228,28 @@ def test_counter_outside_output(out_dirs):
     assert nodes.H3ClownShotCounter._saved_shot("../../somewhere/clip") == 0
 
 
-@pytest.mark.xfail(strict=True, reason="B8: startswith() without a separator lets ../output_secret through")
 def test_counter_sibling_folder_escape(out_dirs):
+    """B8: startswith() without a separator let ../output_secret through, also from GET /clown/saved_shot."""
     out, _ = out_dirs
     touch(str(out.parent / "output_secret" / "x" / "clip_00007.safetensors"))
     assert nodes.H3ClownShotCounter._saved_shot("../output_secret/x/clip") == 0
+    touch(str(out.parent / "output_secret" / "clip_00003_.safetensors"))
+    assert not nodes.H3ClownShotCounter._auto_mode_only("../output_secret/clip")
+    status, body = call(route("GET", "/clown/saved_shot"), FakeRequest("GET", query={"prefix": "../output_secret/x/clip"}))
+    assert (status, body) == (200, {"last": 0, "next": 1})
+
+
+@pytest.mark.parametrize("prefix", ["", ".", "  ", "run/.."])
+def test_counter_prefix_naming_the_output_folder_itself(out_dirs, prefix):
+    """A prefix that names the output folder itself would look for files in the folder above it."""
+    out, _ = out_dirs
+    touch(str(out.parent / "output_00004.safetensors"))
+    assert nodes.H3ClownShotCounter._saved_shot(prefix) == 0
+
+
+def test_counter_prefix_parts(out_dirs):
+    out, _ = out_dirs
+    root = os.path.realpath(out)
+    assert nodes.H3ClownShotCounter._prefix_parts("run/clip") == (os.path.join(root, "run"), "clip")
+    assert nodes.H3ClownShotCounter._prefix_parts("clip") == (root, "clip")
+    assert nodes.H3ClownShotCounter._prefix_parts("../x/clip") is None
