@@ -126,8 +126,15 @@ async function firstClipExists(pair) {
   return !!(await post("/clown_chain/slot_exists", { latent_path: loadPath(pair), clip_index: 1 })).exists;
 }
 
-async function clearLatents(pair) {
-  return (await post("/clown_chain/clear_latents", { latent_path: loadPath(pair) })).removed | 0;
+// the Save node's filename_prefix: Clear latents only deletes that prefix's numbered slots
+function savePrefix(pair) {
+  const p = widgetValue(pair.save, "filename_prefix");
+  return typeof p === "string" && p.trim() ? p.trim() : null;
+}
+
+async function clearLatents(pair, dryRun = false) {
+  return post("/clown_chain/clear_latents",
+              { latent_path: loadPath(pair), prefix: savePrefix(pair), dry_run: dryRun });
 }
 
 // a message under the indices until the next button press
@@ -351,7 +358,7 @@ app.registerExtension({
       resetBtn.title = "Set Load 0 / Save 1. Does not queue or delete files.";
       const clearBtn = document.createElement("button");
       clearBtn.textContent = "Clear latents";
-      clearBtn.title = "Delete numbered chain slots (clip_00001.safetensors and so on). Custom filenames are left alone. Does not change indices or queue.";
+      clearBtn.title = "Delete the Save node's numbered chain slots (clip_00001.safetensors and so on), after asking. Other prefixes and custom filenames are left alone. Does not change indices or queue.";
       row.append(approve, reroll);
       row2.append(chainBtn, resetBtn);
       row3.append(clearBtn);
@@ -414,10 +421,23 @@ app.registerExtension({
           return;
         }
         try {
-          const n = await clearLatents(pair);
-          say(this, n
-            ? `Removed ${n} numbered slot${n === 1 ? "" : "s"}. Custom names kept.`
-            : "No numbered chain slots to remove.");
+          const found = await clearLatents(pair, true);
+          const count = found.count | 0;
+          if (!count) {
+            say(this, "No numbered chain slots to remove.");
+            return;
+          }
+          const prefix = savePrefix(pair);
+          const where = `output/${found.folder ? found.folder + "/" : ""}`;
+          const what = prefix ? `"${prefix.split(/[\\/]/).pop()}"` : "every";
+          const list = (found.names || []).join("\n  ") + (count > (found.names || []).length ? "\n  ..." : "");
+          if (!confirm(`Delete ${count} numbered ${what} clip${count === 1 ? "" : "s"} from ${where}?\n  ${list}\n\n` +
+                       "This can't be undone.")) {
+            say(this, "Nothing deleted.");
+            return;
+          }
+          const n = (await clearLatents(pair)).removed | 0;
+          say(this, `Removed ${n} numbered slot${n === 1 ? "" : "s"}. Custom names kept.`);
         } catch (err) {
           say(this, `Couldn't clear latents: ${err.message}`);
         }

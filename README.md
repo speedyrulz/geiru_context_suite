@@ -195,9 +195,9 @@ A renamed copy of nikodemon's Chain node. It steps Geiru Load Latent and Geiru S
 |---|---|
 | **Approve** | Moves Load and Save up one and runs the next shot. |
 | **Run/Re-roll** | Runs the current shot again. |
-| **Chain** | Approve on a loop (`segments` 0 = until Stop). |
+| **Chain** | Approve on a loop (`segments` 0 = until Stop). While a shot is running this button reads **Stop**, which always frees the buttons. |
 | **Reset** | Sets Load 0 / Save 1. |
-| **Clear latents** | Deletes the saved shots in the Load folder. |
+| **Clear latents** | Asks first, then deletes the Save node's numbered shots (`clip_00001.safetensors` and so on). Other prefixes in the same folder are left alone. |
 
 ## Geiru Save Latent and Geiru Load Latent
 

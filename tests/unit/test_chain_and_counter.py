@@ -57,6 +57,34 @@ def test_clear_clip_slots(out_dirs):
     assert chain._clear_clip_slots("../x") == 0
 
 
+def test_clear_clip_slots_only_the_save_prefix(out_dirs):
+    """B4: with the Save node's prefix, Clear latents leaves other prefixes in the same folder alone."""
+    out, _ = out_dirs
+    d = out / "chain"
+    mine = ["clip_00001.safetensors", "clip_00002_.safetensors", "clip_clip003.safetensors",
+            "clip_00004.safetensors.tmp"]
+    others = ["take2_00001.safetensors", "clipper_00001.safetensors", "xclip_00001.safetensors", "clip_1.safetensors"]
+    for f in mine + others:
+        touch(str(d / f))
+    assert chain._chain_slots("chain", "chain/clip") == (os.path.realpath(d), sorted(mine))
+    assert chain._chain_slots("ignored", "chain/clip")[1] == sorted(mine)      # the prefix decides the folder
+    assert chain._clear_clip_slots("chain", "chain/clip") == 4
+    assert sorted(os.listdir(d)) == sorted(others)
+    touch(str(out / "clip_00001.safetensors"))
+    assert chain._chain_slots("chain", "clip") == (os.path.realpath(out), ["clip_00001.safetensors"])
+
+
+@pytest.mark.parametrize("prefix", ["../x/clip", "../output_secret/clip", "/abs/clip", "chain/..", ""])
+def test_prefix_slots_stay_in_output(out_dirs, prefix):
+    out, _ = out_dirs
+    touch(str(out.parent / "x" / "clip_00001.safetensors"))
+    touch(str(out.parent / "output_secret" / "clip_00001.safetensors"))
+    if prefix:
+        assert chain._prefix_slots(prefix) == (None, None)
+        assert chain._clear_clip_slots("chain", prefix) == 0
+    assert os.path.exists(out.parent / "x" / "clip_00001.safetensors")
+
+
 # ---------------------------------------------------------------- same-origin guard
 
 def guard(method="POST", **headers):
@@ -121,6 +149,24 @@ def test_routes(out_dirs):
     status, body = call(route("POST", "/clown_chain/clear_latents"),
                         FakeRequest("POST", headers=ok, body={"latent_path": "chain"}))
     assert (status, body) == (200, {"removed": 1})
+
+
+def test_clear_latents_route_dry_run_and_prefix(out_dirs):
+    out, _ = out_dirs
+    ok = {"Host": "127.0.0.1:8188", "Origin": "http://127.0.0.1:8188"}
+    for f in ("clip_00001.safetensors", "clip_00002.safetensors", "take2_00001.safetensors"):
+        touch(str(out / "chain" / f))
+    post = route("POST", "/clown_chain/clear_latents")
+    status, body = call(post, FakeRequest("POST", headers=ok, body={"latent_path": "chain", "prefix": "chain/clip",
+                                                                     "dry_run": True}))
+    assert (status, body) == (200, {"count": 2, "folder": "chain",
+                                    "names": ["clip_00001.safetensors", "clip_00002.safetensors"]})
+    assert len(os.listdir(out / "chain")) == 3
+    status, body = call(post, FakeRequest("POST", headers=ok, body={"latent_path": "chain", "prefix": "chain/clip"}))
+    assert (status, body) == (200, {"removed": 2})
+    assert os.listdir(out / "chain") == ["take2_00001.safetensors"]
+    status, body = call(post, FakeRequest("POST", headers=ok, body={"prefix": "clip", "dry_run": True}))
+    assert body == {"count": 0, "folder": "", "names": []}
 
 
 def test_chain_node():

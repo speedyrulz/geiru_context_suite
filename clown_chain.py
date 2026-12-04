@@ -64,15 +64,38 @@ def _latent_folder(path):
 _CHAIN_SLOT_FILE = re.compile(r"(?:_\d{5}|_\d{5}_|_clip\d{3})\.safetensors(?:\.tmp)?$")
 
 
-def _clear_clip_slots(latent_path):
-    """Delete numbered chain slots. Custom filenames are left alone."""
-    folder = _latent_folder(latent_path)
-    if not folder:
-        return 0
+def _prefix_slots(prefix):
+    """Where a Save node with this filename_prefix writes (the way ComfyUI's get_save_image_path splits it): its
+    folder, and a pattern for its numbered slots. (None, None) if it would land outside the output folder."""
+    p = os.path.normpath((prefix or "").strip().strip('"').strip("'"))
+    sub, name = os.path.dirname(p), os.path.basename(p)
+    if not name or name in (".", "..") or os.path.isabs(p):
+        return None, None
+    root = os.path.realpath(folder_paths.get_output_directory())
+    folder = os.path.realpath(os.path.join(root, sub))
+    if folder != root and not folder.startswith(root + os.sep):
+        return None, None
+    return folder, re.compile(re.escape(name) + r"(?:_\d{5}|_\d{5}_|_clip\d{3})\.safetensors(?:\.tmp)?$")
+
+
+def _chain_slots(latent_path, prefix=None):
+    """The numbered chain slots Clear latents would delete: the Save node's own (prefix given), else every numbered
+    slot in the Load node's folder. (folder, [names])."""
+    if prefix:
+        folder, pattern = _prefix_slots(prefix)
+        match = pattern.match if pattern else None
+    else:
+        folder, match = _latent_folder(latent_path), _CHAIN_SLOT_FILE.search
+    if not folder or not os.path.isdir(folder):
+        return None, []
+    return folder, sorted(n for n in os.listdir(folder) if match(n) and os.path.isfile(os.path.join(folder, n)))
+
+
+def _clear_clip_slots(latent_path, prefix=None):
+    """Delete numbered chain slots (only the Save node's prefix, when given). Custom filenames are left alone."""
+    folder, names = _chain_slots(latent_path, prefix)
     removed = 0
-    for name in os.listdir(folder):
-        if not _CHAIN_SLOT_FILE.search(name):
-            continue
+    for name in names:
         fp = os.path.join(folder, name)
         try:
             os.remove(fp)
@@ -166,8 +189,13 @@ def register_routes():
     @same_origin
     async def _clear_latents_route(request):
         data = await request.json()
-        n = _clear_clip_slots(data.get("latent_path") or "h3_context")
-        return web.json_response({"removed": n})
+        path, prefix = data.get("latent_path") or "h3_context", (data.get("prefix") or "").strip() or None
+        if data.get("dry_run"):                     # what would go: for the browser's "are you sure?"
+            folder, names = _chain_slots(path, prefix)
+            root = os.path.realpath(folder_paths.get_output_directory())
+            rel = os.path.relpath(folder, root).replace(os.sep, "/") if folder else ""
+            return web.json_response({"count": len(names), "folder": "" if rel == "." else rel, "names": names[:5]})
+        return web.json_response({"removed": _clear_clip_slots(path, prefix)})
 
     register_routes._done = True
 
@@ -192,7 +220,7 @@ class H3ClownChain:
                    "Motion Context MultiRef. Approve advances Load/Save and runs the next clip. Run/Re-roll queues the "
                    "current slot (use this instead of ComfyUI's Run). Chain is Approve on a loop; at Load 0 / Save 1 with "
                    "no clip 1 saved it generates clip 1 first. segments = clips before stopping (0 = until Stop). Reset sets "
-                   "Load 0 / Save 1. Clear latents deletes numbered chain slots. Load, Save and this node must sit in the "
+                   "Load 0 / Save 1. Clear latents deletes the Save node's numbered slots, after asking. Load, Save and this node must sit in the "
                    "same canvas group.")
 
     def noop(self, segments=0):
