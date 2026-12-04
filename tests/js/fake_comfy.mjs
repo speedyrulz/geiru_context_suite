@@ -59,7 +59,10 @@ export class FakeApi {
     this.posted = [];          // [path, body]
     this.prompts = [];         // prompt ids handed out
     this.rejectNext = 0;       // how many queuePrompt calls ComfyUI turns down (400, node errors)
-    if (this.__geiruQueue) this.__geiruQueue.waiters.length = 0;
+    if (this.__geiruQueue) {          // web/geiru_queue.js's state: ids restart at p1 in every test
+      this.__geiruQueue.waiters.length = 0;
+      this.__geiruQueue.finished.clear();
+    }
     this.queue = { queue_running: [], queue_pending: [] };
     this.nextId = 1;
   }

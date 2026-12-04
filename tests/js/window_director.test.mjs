@@ -84,3 +84,13 @@ test("Reset asks first", async () => {
   await click(button(node, "Reset"));
   assert.equal(api.posted.filter(([p]) => p === "/geiru_window_director/reset").length, 1);
 });
+
+test("B12: another prompt finishing, or another tab's Cancel, doesn't free the buttons", async () => {
+  await click(button(node, "Run/Re-roll"));
+  api.emit("execution_interrupted", { prompt_id: "another-tab" });
+  api.emit("execution_success", { prompt_id: "someone-else" });
+  await settle();
+  assert.equal(busy(), true);
+  await finish({ pending: 1 });
+  assert.equal(busy(), false);
+});

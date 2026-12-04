@@ -2,7 +2,7 @@
 // (whose buttons come from NikoDemon80's ComfyUI-H3-Motion-Context Chain node, GPL-3.0).
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
-import { queueRun } from "./geiru_queue.js";
+import { isRun, queueRun } from "./geiru_queue.js";
 
 const NODE = "GeiruWindowDirector";
 const EVENT = "geiru_window_director.status";
@@ -227,16 +227,20 @@ async function press(node, action) {
     g.rendering = 0;
   }
   g.awaiting = true;
+  g.promptId = undefined;               // not known yet: its finishing is checked once it is
   const run = (g.run = (g.run | 0) + 1);
   live = node;
   paint(node);
-  let queued;
+  let res;
   try {
-    ({ queued } = await queueRun());
+    res = await queueRun();
   } finally {
     if (a) a.value = "reroll";          // a plain Run afterwards only re-rolls the current window
   }
-  if (!queued && g.awaiting && g.run === run) rejected(node);
+  if (!g.awaiting || g.run !== run) return;          // stopped meanwhile
+  if (!res.queued) { rejected(node); return; }
+  g.promptId = res.promptId;
+  if (res.ended !== undefined) done(res.ended, { detail: { prompt_id: res.promptId } });   // a quick (cached) run
 }
 
 // Stop: give the buttons back. A run already queued still finishes; its result just isn't waited for.
@@ -266,9 +270,10 @@ function rejected(node) {
   });
 }
 
-function done(ok) {
+// a run finished (ok) or failed / was cancelled. Only this node's own run counts.
+function done(ok, e) {
   const node = live;
-  if (!node?._gwd?.awaiting) return;
+  if (!node?._gwd?.awaiting || node._gwd.promptId === undefined || !isRun(e, node._gwd.promptId)) return;
   const g = node._gwd;
   g.awaiting = false;
   g.rendering = 0;
@@ -292,9 +297,9 @@ api.addEventListener(EVENT, (e) => {
     }
   }
 });
-api.addEventListener("execution_success", () => done(true));
-api.addEventListener("execution_error", () => done(false));
-api.addEventListener("execution_interrupted", () => done(false));
+api.addEventListener("execution_success", (e) => done(true, e));
+api.addEventListener("execution_error", (e) => done(false, e));
+api.addEventListener("execution_interrupted", (e) => done(false, e));
 
 app.registerExtension({
   name: "geiru.context.suite.window_director",

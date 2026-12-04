@@ -165,3 +165,41 @@ test("B4: nothing to delete: no question", async () => {
   assert.equal(dialogs.confirm.length, 0);
   assert.match(text(chain), /No numbered chain slots/);
 });
+
+// ---------------------------------------------------------------- B12: only its own run
+
+test("B12: another prompt finishing, or another tab's Cancel, doesn't move the chain", async () => {
+  api.routes["/clown_chain/slot_exists"] = () => [200, { exists: true }];
+  await click(button(chain, "Chain"));
+  const mine = api.prompts.at(-1);
+  api.emit("execution_success", { prompt_id: "someone-else" });
+  api.emit("execution_interrupted", { prompt_id: "another-tab" });
+  await settle();
+  assert.deepEqual(indices(), [1, 2]);
+  assert.equal(app.queued, 1);
+  assert.equal(busy(), true);
+  api.emit("execution_success", { prompt_id: mine });
+  await settle();
+  assert.deepEqual(indices(), [2, 3]);
+  assert.equal(app.queued, 2);
+});
+
+test("B12: a cached run that finishes before its id comes back still moves the chain on", async () => {
+  api.routes["/clown_chain/slot_exists"] = () => [200, { exists: true }];
+  widget(chain, "segments").value = 2;
+  const queue = app.queuePrompt;
+  app.queuePrompt = async function () {
+    const res = await api.queuePrompt(0, {});
+    api.emit("execution_success", { prompt_id: res.prompt_id });
+    return true;
+  };
+  try {
+    await click(button(chain, "Chain"));
+    await settle();
+  } finally {
+    app.queuePrompt = queue;
+  }
+  assert.equal(api.prompts.length, 2);
+  assert.deepEqual(indices(), [2, 3]);
+  assert.equal(busy(), false);
+});

@@ -5,7 +5,7 @@
 // H3 Motion Context Load / Save Latent nodes (both packs use those names), and Geiru Save / Load Latent.
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
-import { queueRun } from "./geiru_queue.js";
+import { isRun, queueRun } from "./geiru_queue.js";
 
 // Geiru Save / Load Latent, or the Motion Context ones: either works
 const LOADS = ["MiniMaxH3MotionContextLoadLatent", "GeiruLoadLatent"];
@@ -282,20 +282,26 @@ async function queueOnce(ctrl) {
   const c = ctrl._clownChain;
   const run = (c.run = (c.run | 0) + 1);
   c.awaiting = true;
+  c.promptId = undefined;                        // not known yet: its finishing is checked once it is
   live = ctrl;
   paint(ctrl);
-  const { queued } = await queueRun();
-  if (c.run !== run || !c.awaiting) return queued;   // finished or stopped meanwhile
+  const { queued, promptId, ended } = await queueRun();
+  if (c.run !== run || !c.awaiting) return queued;   // stopped meanwhile
   if (!queued) {
     stopChain(ctrl);
     say(ctrl, "ComfyUI didn't run it - check its error message.");
+    return false;
   }
-  return queued;
+  c.promptId = promptId;
+  if (ended !== undefined) onPromptDone(ended, { detail: { prompt_id: promptId } });   // a quick (cached) run
+  return true;
 }
 
-function onPromptDone(ok) {
+// a run finished (ok) or failed / was cancelled. Only this node's own run counts.
+function onPromptDone(ok, e) {
   const ctrl = live;
-  if (!ctrl?._clownChain?.awaiting) return;
+  const c = ctrl?._clownChain;
+  if (!c?.awaiting || c.promptId === undefined || !isRun(e, c.promptId)) return;
   ctrl._clownChain.awaiting = false;
   if (!ok) {
     stopChain(ctrl);
@@ -323,9 +329,9 @@ function onPromptDone(ok) {
   queueOnce(ctrl);
 }
 
-api.addEventListener("execution_success", () => onPromptDone(true));
-api.addEventListener("execution_error", () => onPromptDone(false));
-api.addEventListener("execution_interrupted", () => onPromptDone(false));
+api.addEventListener("execution_success", (e) => onPromptDone(true, e));
+api.addEventListener("execution_error", (e) => onPromptDone(false, e));
+api.addEventListener("execution_interrupted", (e) => onPromptDone(false, e));
 
 app.registerExtension({
   name: "clown.context.suite.chain",
