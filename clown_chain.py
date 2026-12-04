@@ -158,6 +158,20 @@ def _reject_csrf(request, web):
     return None
 
 
+def same_origin(handler):
+    """Wrap an aiohttp route handler that changes something: refuse cross-site requests, and ones whose Origin
+    (or Referer) doesn't match Host. ComfyUI's own check only covers a server on a loopback address."""
+    from aiohttp import web
+
+    @wraps(handler)
+    async def wrapped(request):
+        blocked = _reject_csrf(request, web)
+        if blocked is not None:
+            return blocked
+        return await handler(request)
+    return wrapped
+
+
 def register_routes():
     """POST /clown_chain/slot_exists and /clown_chain/clear_latents for the buttons."""
     try:
@@ -168,15 +182,6 @@ def register_routes():
     server = getattr(PromptServer, "instance", None)
     if server is None or getattr(register_routes, "_done", False):
         return
-
-    def same_origin(handler):
-        @wraps(handler)
-        async def wrapped(request):
-            blocked = _reject_csrf(request, web)
-            if blocked is not None:
-                return blocked
-            return await handler(request)
-        return wrapped
 
     @server.routes.post("/clown_chain/slot_exists")
     @same_origin

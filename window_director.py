@@ -664,13 +664,16 @@ try:
             return web.Response(status=404)
         return web.FileResponse(p, headers={"Cache-Control": "no-cache"})
 
+    from .clown_chain import same_origin
+
     @PromptServer.instance.routes.post("/geiru_window_director/reset")
+    @same_origin                                   # it deletes a folder: same-origin requests only
     async def _route_reset(request):
         try:
             body = await request.json()
         except Exception:
             body = {}
-        name = body.get("run", "take1")
+        name = body.get("run", "take1") if isinstance(body, dict) else "take1"
         d = _run_dir(name, make=False)
         if os.path.isdir(d):
             shutil.rmtree(d, ignore_errors=True)

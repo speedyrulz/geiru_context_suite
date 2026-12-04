@@ -264,15 +264,34 @@ def test_thumb_route(out_dirs):
     assert call(get, FakeRequest("GET", query={"run": "take1", "t": "1", "kind": "webp"}))[0] == 200
 
 
+SAME_ORIGIN = {"Host": "192.168.1.20:8188", "Origin": "http://192.168.1.20:8188"}
+
+
 def test_reset_route(out_dirs):
     d = wd._run_dir("take1")
     wd._write_meta(d, {"total": 2})
     post = route("POST", "/geiru_window_director/reset")
-    status, body = call(post, FakeRequest("POST", body={"run": "take1"}))
+    status, body = call(post, FakeRequest("POST", headers=SAME_ORIGIN, body={"run": "take1"}))
     assert status == 200 and body["total"] == 0 and "run cleared" in body["msg"]
     assert not os.path.exists(d)
-    status, body = call(post, FakeRequest("POST", body=ValueError("bad json")))
+    status, body = call(post, FakeRequest("POST", headers=SAME_ORIGIN, body=ValueError("bad json")))
     assert status == 200 and body["run"] == "take1"
+    status, body = call(post, FakeRequest("POST", headers=SAME_ORIGIN, body=["not", "a", "dict"]))
+    assert status == 200 and body["run"] == "take1"
+
+
+@pytest.mark.parametrize("headers", [
+    {"Host": "192.168.1.20:8188", "Origin": "http://evil.example"},
+    {"Host": "192.168.1.20:8188"},
+    {**SAME_ORIGIN, "Sec-Fetch-Site": "cross-site"},
+])
+def test_reset_route_refuses_other_sites(out_dirs, headers):
+    """B9: it deletes a folder, and ComfyUI's own origin check only covers a server on a loopback address."""
+    d = wd._run_dir("take1")
+    wd._write_meta(d, {"total": 2})
+    status, _ = call(route("POST", "/geiru_window_director/reset"), FakeRequest("POST", headers=headers,
+                                                                                body={"run": "take1"}))
+    assert status == 403 and os.path.isdir(d)
 
 
 def test_director_node_needs_hybrid_windows():
