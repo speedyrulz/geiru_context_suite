@@ -17,6 +17,8 @@ Wire it after Geiru Context (and before Geiru Keystone, which keeps latent 0 cle
 through so the real latents can be put back. Geiru Context's degradation_protection switch turns it on and off.
 """
 
+import logging
+
 from .nodes import _split, _carry_masks, _pack, NestedTensor
 from .clown_keyframe import _add_restore
 
@@ -94,16 +96,16 @@ class H3ClownContextNoise:
 
     def noise(self, latent, enabled=True, strength=1.0, fade="linear", skip_first=True, model=None):
         if not bool(enabled) or float(strength) <= 0:
-            print(f"[{WHO}] off - latent passed through")
+            logging.info(f"[{WHO}] off - latent passed through")
             return (latent, model)
         if isinstance(latent, dict) and latent.get("geiru_protection", True) is False:
-            print(f"[{WHO}] degradation protection is off on Geiru Context - latent passed through")
+            logging.info(f"[{WHO}] degradation protection is off on Geiru Context - latent passed through")
             return (latent, model)
         out, values, why = _ramp(latent, strength, bool(skip_first), fade)
         if not values:
-            print(f"[{WHO}] {why or 'nothing to add noise to'} - latent passed through")
+            logging.info(f"[{WHO}] {why or 'nothing to add noise to'} - latent passed through")
             return (latent, model)
-        print(f"[{WHO}] held latents get part of the current noise: {values} (fading to clean at the join)"
+        logging.info(f"[{WHO}] held latents get part of the current noise: {values} (fading to clean at the join)"
               + ("" if model is not None else " - plug the model through to put the real ones back"))
         return (out, _add_restore(model, out, WHO))
 

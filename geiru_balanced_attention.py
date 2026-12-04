@@ -283,7 +283,7 @@ def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chu
     diffusion_model = m.get_model_object("diffusion_model")
     h3_blocks = getattr(diffusion_model, "blocks", None)
     if not h3_blocks or not hasattr(h3_blocks[0], "attn") or not hasattr(h3_blocks[0].attn, "qkv_proj"):
-        print(f"[{who}] model doesn't look like MiniMax H3, so the balance isn't added")
+        logging.warning(f"[{who}] model doesn't look like MiniMax H3, so the balance isn't added")
         return None
     b = float(balance)
     stats = {"logged": False}
@@ -762,14 +762,14 @@ def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chu
         why = ("ComfyUI's attention doesn't take an attention override here, and this pack's copy of H3's "
                "attention forward doesn't fit this ComfyUI (update the pack)")
         if not plan:
-            print(f"[{who}] {why}, so the balance isn't added")
+            logging.warning(f"[{who}] {why}, so the balance isn't added")
             return None
-        print(f"[{who}] blocks {_ranges(skipped)} left without the balance: {why}")
+        logging.warning(f"[{who}] blocks {_ranges(skipped)} left without the balance: {why}")
 
     m.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, patch_key, wrapper)
     for key_name, attn, prev, i, stock, path, copy_ok in plan:
         m.add_object_patch(key_name, types.MethodType(make_forward(prev, i, stock, path, copy_ok), attn))
     if others:
-        print(f"[{who}] sits on top of the attention patch already on those blocks ({', '.join(sorted(others))}); "
+        logging.info(f"[{who}] sits on top of the attention patch already on those blocks ({', '.join(sorted(others))}); "
               f"it takes over only where the balance applies")
     return m

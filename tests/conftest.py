@@ -8,6 +8,7 @@ Either way the pack's modules are loaded as a package named geiru_context_suite_
 repository, without running its __init__.py, and a fake `server` module records the HTTP routes the pack
 registers, so their handlers can be called directly.
 """
+import logging
 import os
 import sys
 from pathlib import Path
@@ -70,3 +71,27 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if "real_comfy" in item.keywords and not _harness.REAL_COMFY:
             item.add_marker(skip_real)
+
+
+class _Unprefixed(logging.Handler):
+    """Collects the pack's log lines that don't start with its [Geiru ...] prefix (R7: one format users can filter)."""
+    def __init__(self):
+        super().__init__(logging.DEBUG)
+        self.bad = []
+
+    def emit(self, record):
+        path = Path(record.pathname).resolve()
+        if path.parent == _harness.REPO and not record.getMessage().startswith("[Geiru "):
+            self.bad.append(f"{path.name}:{record.lineno}: {record.getMessage()}")
+
+
+@pytest.fixture(autouse=True)
+def _console_lines_have_the_prefix():
+    handler = _Unprefixed()
+    root = logging.getLogger()
+    root.addHandler(handler)
+    try:
+        yield
+    finally:
+        root.removeHandler(handler)
+    assert not handler.bad, "log lines without the [Geiru ...] prefix:\n" + "\n".join(handler.bad)

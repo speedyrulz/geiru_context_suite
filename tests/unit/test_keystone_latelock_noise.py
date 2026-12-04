@@ -5,7 +5,7 @@ import types
 import pytest
 import torch
 
-from _harness import av_latent, load, make_patcher, split, wrappers_of
+from _harness import av_latent, load, logged, make_patcher, split, wrappers_of
 
 nodes = load("nodes")
 kf = load("clown_keyframe")
@@ -76,12 +76,12 @@ def test_keystone_back_placements(placement, front, back):
     assert split(out)[0].shape[2] == T                       # the back latent is never written into the shot
 
 
-def test_keystone_no_back_when_anchoring_holds_the_end(capsys):
+def test_keystone_no_back_when_anchoring_holds_the_end(caplog):
     lat = dict(context_output(), geiru_anchored=True)
     out, m = graft(lat, "keystone front + back")
     assert "clown_keyframe_back" not in out
     assert "model_function_wrapper" not in m.model_options
-    assert "Geiru Anchoring holds the end" in capsys.readouterr().out
+    assert "Geiru Anchoring holds the end" in logged(caplog)
 
 
 def test_keystone_without_context_has_nothing_to_restore():
@@ -149,7 +149,7 @@ def test_restore_wrapper_puts_originals_back():
     v, a = split(av_latent(T, A))
     x, shapes = comfy.utils.pack_latents([v, a])
     original = torch.full((1, 24, 1, 4, 6), 7.0)
-    w = kf._restore_wrapper({0: original, 3: original * 2}, "t")
+    w = kf._restore_wrapper({0: original, 3: original * 2}, "Geiru test")
     out = w(lambda *args, **kwargs: x.clone(), latent_shapes=shapes)
     ov, oa = comfy.utils.unpack_latents(out, shapes)
     assert ov[0, 0, :5, 0, 0].tolist() == [7.0, 1.0, 2.0, 14.0, 4.0]
@@ -158,13 +158,13 @@ def test_restore_wrapper_puts_originals_back():
 
 def test_restore_wrapper_single_stream_and_mismatch():
     v = av_latent(T)["samples"]
-    w = kf._restore_wrapper({0: torch.full((1, 24, 1, 4, 6), 7.0), 1: torch.zeros(1, 24, 1, 8, 8)}, "t")
+    w = kf._restore_wrapper({0: torch.full((1, 24, 1, 4, 6), 7.0), 1: torch.zeros(1, 24, 1, 8, 8)}, "Geiru test")
     out = w(lambda *args, **kwargs: v.clone())
     assert out[0, 0, :2, 0, 0].tolist() == [7.0, 1.0]       # the wrong-sized original is skipped
 
 
 def test_restore_wrapper_never_loses_the_render():
-    w = kf._restore_wrapper({0: torch.zeros(1)}, "t")
+    w = kf._restore_wrapper({0: torch.zeros(1)}, "Geiru test")
     sentinel = object()
     assert w(lambda *a, **k: sentinel, latent_shapes=[(1,), (1,)]) is sentinel
 
@@ -193,7 +193,7 @@ def _tack_call(wrapper, step, sigmas, window=None, with_mask=True):
 def test_tack_wrapper_from_its_step():
     sigmas = torch.linspace(1, 0, 9)
     lat = torch.full((1, 24, 1, 4, 6), 9.0)
-    w = kf._tack_wrapper(lat, 4, None, "t")
+    w = kf._tack_wrapper(lat, 4, None, "Geiru test")
     x, out, seen = _tack_call(w, 3, sigmas)
     assert seen["x"] is x                                    # before the step: untouched
     x, out, seen = _tack_call(w, 4, sigmas)
@@ -205,13 +205,13 @@ def test_tack_wrapper_from_its_step():
 
 
 def test_tack_wrapper_builds_a_mask_when_none_given():
-    w = kf._tack_wrapper(torch.zeros(1, 24, 1, 4, 6), 0, None, "t")
+    w = kf._tack_wrapper(torch.zeros(1, 24, 1, 4, 6), 0, None, "Geiru test")
     _, _, seen = _tack_call(w, 0, torch.linspace(1, 0, 9), with_mask=False)
     assert seen["c"]["denoise_mask"].shape == (1, 1, T + 1, 4, 6)
 
 
 def test_tack_wrapper_only_on_the_window_holding_the_end():
-    w = kf._tack_wrapper(torch.zeros(1, 24, 1, 4, 6), 0, None, "t")
+    w = kf._tack_wrapper(torch.zeros(1, 24, 1, 4, 6), 0, None, "Geiru test")
     win = types.SimpleNamespace(index_list=list(range(0, 40)), total_frames=T)
     x, _, seen = _tack_call(w, 0, torch.linspace(1, 0, 9), window=win)
     assert seen["x"] is x
@@ -220,25 +220,25 @@ def test_tack_wrapper_only_on_the_window_holding_the_end():
     assert seen["x"].shape[-1] > x.shape[-1]
 
 
-def test_tack_wrapper_skips_wrong_size_and_chains_prev(capsys):
+def test_tack_wrapper_skips_wrong_size_and_chains_prev(caplog):
     calls = []
 
     def prev(apply_model, args):
         calls.append(args["input"].shape)
         return apply_model(args["input"], args["timestep"], **args["c"])
 
-    w = kf._tack_wrapper(torch.zeros(1, 24, 1, 8, 8), 0, prev, "t")
+    w = kf._tack_wrapper(torch.zeros(1, 24, 1, 8, 8), 0, prev, "Geiru test")
     x, out, _ = _tack_call(w, 0, torch.linspace(1, 0, 9))
     assert calls == [x.shape] and torch.equal(out, x)
-    assert "doesn't match the shot" in capsys.readouterr().out
+    assert "doesn't match the shot" in logged(caplog)
 
 
 def test_set_tack_replaces_an_earlier_tack():
     m = make_patcher()
     base = lambda apply_model, args: apply_model(args["input"], args["timestep"], **args["c"])  # noqa: E731
     m.set_model_unet_function_wrapper(base)
-    m1 = kf._set_tack(m, torch.zeros(1, 24, 1, 4, 6), 0, "t")
-    m2 = kf._set_tack(m1, torch.ones(1, 24, 1, 4, 6), 4, "t")
+    m1 = kf._set_tack(m, torch.zeros(1, 24, 1, 4, 6), 0, "Geiru test")
+    m2 = kf._set_tack(m1, torch.ones(1, 24, 1, 4, 6), 4, "Geiru test")
     w = m2.model_options["model_function_wrapper"]
     assert w._prev is base
     assert m.model_options["model_function_wrapper"] is base  # the input model is not changed
@@ -306,12 +306,12 @@ def test_late_lock_back_sets_the_tack_from_swap_step():
     assert seen["x"].shape[-1] > x.shape[-1]
 
 
-def test_late_lock_nothing_set_up(capsys):
+def test_late_lock_nothing_set_up(caplog):
     lat = context_output()
     m = make_patcher()
     m2, out = kf.H3ClownLateLock().patch(m, lat, 4, "keystone + capstone slots")
     assert out is lat and "denoise_mask_function" not in m2.model_options
-    assert "nothing set up" in capsys.readouterr().out
+    assert "nothing set up" in logged(caplog)
 
 
 def test_late_lock_follows_protection_switch():
@@ -357,11 +357,11 @@ def test_noise_node():
     assert noise.H3ClownContextNoise().noise(off, model=m) == (off, m)
 
 
-def test_noise_says_why_it_passed_through(capsys, monkeypatch):
+def test_noise_says_why_it_passed_through(caplog, monkeypatch):
     """B13: a noise mask of the wrong shape used to be reported as "nothing held (first shot?)"."""
     first = av_latent(T, A)
     noise.H3ClownContextNoise().noise(first)
-    assert "nothing held (first shot, or no Geiru Context before it)" in capsys.readouterr().out
+    assert "nothing held (first shot, or no Geiru Context before it)" in logged(caplog)
 
     lat = context_output()
     v, a = split(lat, "noise_mask")
@@ -371,12 +371,12 @@ def test_noise_says_why_it_passed_through(capsys, monkeypatch):
     from comfy.nested_tensor import NestedTensor
     only0["noise_mask"] = NestedTensor((vm, a))
     assert noise.H3ClownContextNoise().noise(only0, skip_first=True)[0] is only0
-    assert "only latent 0 is held, and skip_first leaves it alone" in capsys.readouterr().out
+    assert "only latent 0 is held, and skip_first leaves it alone" in logged(caplog)
 
     real = noise._carry_masks
     monkeypatch.setattr(noise, "_carry_masks", lambda *args: [m[:, :, :, :2] if m.ndim == 5 else m for m in real(*args)])
     assert noise.H3ClownContextNoise().noise(lat)[0] is lat
-    out = capsys.readouterr().out
+    out = logged(caplog)
     assert "doesn't match the video latent" in out and "first shot" not in out
 
 
@@ -412,7 +412,7 @@ def test_merged_restore_matches_stacked_wrappers():
     assert ov[0, 0, :5, 0, 0].tolist() == [7.0, 11.0, 8.0, 3.0, 10.0]
 
 
-def test_noise_keystone_late_lock_share_one_restore(capsys):
+def test_noise_keystone_late_lock_share_one_restore(caplog):
     """Context Noise -> Keystone -> Late Lock: one wrapper (one unpack / clone / pack) holding all three, which
     restores exactly what the three stacked wrappers of 1.1.x did."""
     lat, m = noise.H3ClownContextNoise().noise(context_output(), True, 1.0, "linear", False, model=make_patcher())
@@ -424,17 +424,17 @@ def test_noise_keystone_late_lock_share_one_restore(capsys):
     x, shapes = comfy.utils.pack_latents([v, a])
     stacked = [kf._restore_wrapper(o, who) for o, who in w._geiru_layers]
     want = _stacked(stacked, lambda **k: x.clone())(latent_shapes=shapes)
-    capsys.readouterr()
+    caplog.clear()
     got = w(lambda **k: x.clone(), latent_shapes=shapes)
     assert torch.equal(got, want)
-    assert "[Geiru Context Noise] put the original latent(s)" in capsys.readouterr().out
+    assert "[Geiru Context Noise] put the original latent(s)" in logged(caplog)
 
 
 def test_restore_leaves_wrappers_it_did_not_make():
     m = make_patcher()
     foreign = lambda executor, *a, **k: executor(*a, **k)   # noqa: E731
     m.add_wrapper_with_key(OUTER, kf.RESTORE_KEY, foreign)
-    m2 = kf._add_restore(m, {"clown_keyframe_originals": {0: torch.zeros(1)}}, "t")
+    m2 = kf._add_restore(m, {"clown_keyframe_originals": {0: torch.zeros(1)}}, "Geiru test")
     ws = wrappers_of(m2, OUTER, kf.RESTORE_KEY)
     assert ws[0] is foreign and len(ws) == 2
     assert wrappers_of(m, OUTER, kf.RESTORE_KEY) == [foreign]          # the model passed in is never changed

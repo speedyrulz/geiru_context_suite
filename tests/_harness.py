@@ -229,3 +229,10 @@ def split(latent_or_samples, key="samples"):
 
 def deepcopy_latent(lat):
     return copy.deepcopy(lat)
+
+
+def logged(caplog):
+    """The pack's console lines since the last call, then cleared (what capsys.readouterr().out was for print)."""
+    text = caplog.text
+    caplog.clear()
+    return text

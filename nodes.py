@@ -16,6 +16,7 @@ the noise mask to 0 on them, so the sampler keeps them exactly.
 Audio runs at 40 Hz against 24 fps video, so F frames = round(F * 40/24) audio steps.
 """
 
+import logging
 import math
 import os
 import re
@@ -135,7 +136,7 @@ def _grid_note(who, frames, label):
     """Warn when a window does not land exactly on the 40 Hz grid."""
     if int(frames) % 3 != 0:
         want = float(frames) * FRAME_RESCALE
-        print(f"[{who}] {label} {frames} frames wants {want:.2f} audio steps, "
+        logging.info(f"[{who}] {label} {frames} frames wants {want:.2f} audio steps, "
               f"using {_audio_steps(frames)} (multiples of 3 land exactly on the 40 Hz grid)")
 
 
@@ -144,7 +145,7 @@ def _overhang_note(who, video, audio, label):
     frames = _frames_of(int(video.shape[2]))
     over = _audio_len(audio) - FRAME_RESCALE * frames
     if not (-0.5 < over < 0.5):
-        print(f"[{who}] {label} audio grid looks wrong: {_audio_len(audio)} steps for {frames} frames. "
+        logging.warning(f"[{who}] {label} audio grid looks wrong: {_audio_len(audio)} steps for {frames} frames. "
               "Holding audio anyway, but check the join.")
     return over
 
@@ -244,7 +245,7 @@ def _drop_fl(drop_last, drop_first, who):
     early, late = _drop_blocks(drop_first), _drop_blocks(drop_last)
     for name, v, k in (("drop_last", drop_last, late), ("drop_first", drop_first, early)):
         if not isinstance(v, bool) and int(v) != BLOCK * k:
-            print(f"[{who}] {name} {v} is not a multiple of 17 - using {BLOCK * k}")
+            logging.warning(f"[{who}] {name} {v} is not a multiple of 17 - using {BLOCK * k}")
     return early, late
 
 
@@ -275,14 +276,14 @@ def _hold(who, latent, source, window, drop_last, drop_first, hold_audio, audio_
     F_all = min(_aligned_overlap(window, Lt if at_end else Ls), Lt, Ls)
     if F_all != int(window):
         if at_end:
-            print(f"[{who}] {_overlap_note(window, F_all, Lt, Lt, Ls, 'source')}")
+            logging.warning(f"[{who}] {_overlap_note(window, F_all, Lt, Lt, Ls, 'source')}")
         else:
-            print(f"[{who}] {_overlap_note(window, F_all, Ls, Lt, Ls)}")
+            logging.warning(f"[{who}] {_overlap_note(window, F_all, Ls, Lt, Ls)}")
     kf, kb = _drop_fl(drop_last, drop_first, who)
     F = F_all - BLOCK * (kf + kb)          # held frames
     n = _latents_in(F_all) - 5 * (kf + kb)  # held latents
     if F <= 0 or n <= 0:
-        print(f"[{who}] nothing to hold (overlap {F_all}, drop_last {drop_last}, drop_first {drop_first}) - latent passed through")
+        logging.info(f"[{who}] nothing to hold (overlap {F_all}, drop_last {drop_last}, drop_first {drop_first}) - latent passed through")
         return latent
     if at_end:
         hs = Lt - F_all + BLOCK * kf         # first held frame of this shot
@@ -315,15 +316,15 @@ def _hold(who, latent, source, window, drop_last, drop_first, hold_audio, audio_
         if sa.ndim == 3:
             sa = sa.unsqueeze(0)
         if ta.shape[1:-1] != sa.shape[1:-1]:
-            print(f"[{who}] audio latent shapes differ ({tuple(sa.shape)} vs {tuple(ta.shape)}) - audio not held")
+            logging.warning(f"[{who}] audio latent shapes differ ({tuple(sa.shape)} vs {tuple(ta.shape)}) - audio not held")
         else:
             drop = max(0, int(audio_drop))
             want = F_all - drop                         # frames of held audio
             if want <= 0:
                 if at_end:
-                    print(f"[{who}] audio_drop_first {drop} drops the whole window ({F_all}) - no audio held")
+                    logging.info(f"[{who}] audio_drop_first {drop} drops the whole window ({F_all}) - no audio held")
                 else:
-                    print(f"[{who}] audio_drop_last {drop} drops the whole overlap ({F_all}) - no audio held")
+                    logging.info(f"[{who}] audio_drop_last {drop} drops the whole overlap ({F_all}) - no audio held")
             else:
                 _grid_note(who, want, "audio window")
                 _overhang_note(who, src, sa, "next shot" if at_end else "previous shot")
@@ -347,14 +348,14 @@ def _hold(who, latent, source, window, drop_last, drop_first, hold_audio, audio_
                     masks[ai] = amask
                     held_audio = at
     elif hold_audio:
-        print(f"[{who}] no audio stream in one of the latents - video only")
+        logging.info(f"[{who}] no audio stream in one of the latents - video only")
 
     out = _pack(latent, parts, masks, packed, who)
     extra = (f", audio {held_audio} steps ({held_audio / AUDIO_HZ:.2f}s)"
              + (f" with a {audio_feather_ticks}-step release" if audio_feather_ticks else "")
              if held_audio else ", no audio held")
     whence = "source frames" if at_end else "previous shot's frames"
-    print(f"[{who}] held latents {d0}..{d0 + n - 1} = frames {hs}..{hs + F - 1} "
+    logging.info(f"[{who}] held latents {d0}..{d0 + n - 1} = frames {hs}..{hs + F - 1} "
           f"<- {whence} {sf0}..{sf0 + F - 1} "
           f"(drop_last {BLOCK * kb}, drop_first {BLOCK * kf}){extra}")
     return out
@@ -427,17 +428,17 @@ class H3ClownContextExperimental:
         out["geiru_held"] = raw is not latent                     # False on the first shot: read by Geiru Protection LoRA (experimental repo)
         out["geiru_protection"] = bool(degradation_protection)   # read by Keystone / Late Lock / Context Noise
         if not degradation_protection:
-            print("[Geiru Context] degradation protection off - Keystone, Late Lock and Context Noise will pass through")
+            logging.info("[Geiru Context] degradation protection off - Keystone, Late Lock and Context Noise will pass through")
         return (out,)
 
     def _anchor(self, latent, head_frames, drop_last=17, drop_first=0, hold_audio=True, first_shot=1,
                audio_drop_last=0, audio_feather_ticks=0, shot_number=None, previous_shot=None, **_old):
-        who = "Geiru Context Experimental"
+        who = "Geiru Context"
         if shot_number is not None and int(shot_number) <= int(first_shot):
-            print(f"[{who}] shot {shot_number} is the first shot (first_shot = {first_shot}) - previous latent ignored, latent passed through unchanged")
+            logging.info(f"[{who}] shot {shot_number} is the first shot (first_shot = {first_shot}) - previous latent ignored, latent passed through unchanged")
             return (latent,)
         if not _has_samples(previous_shot):
-            print(f"[{who}] no previous shot latent - latent passed through unchanged")
+            logging.info(f"[{who}] no previous shot latent - latent passed through unchanged")
             return (latent,)
         return (_hold(who, latent, previous_shot, head_frames, drop_last, drop_first, hold_audio, audio_drop_last,
                       audio_feather_ticks, at_end=False),)
@@ -506,12 +507,12 @@ class H3BlockTailAnchorExperimental:
 
     def _anchor(self, latent, tail_frames, drop_last=0, drop_first=17, hold_audio=True,
                audio_drop_first=0, audio_feather_ticks=0, next_shot=None, first_shot=1, shot_number=None, **_old):
-        who = "Geiru Anchoring Experimental"
+        who = "Geiru Anchoring"
         if shot_number is not None and int(shot_number) <= int(first_shot):
-            print(f"[{who}] shot {shot_number} is the first shot (first_shot = {first_shot}) - next_shot not loaded, latent passed through unchanged")
+            logging.info(f"[{who}] shot {shot_number} is the first shot (first_shot = {first_shot}) - next_shot not loaded, latent passed through unchanged")
             return (latent,)
         if not _has_samples(next_shot):
-            print(f"[{who}] no next shot latent - latent passed through unchanged")
+            logging.info(f"[{who}] no next shot latent - latent passed through unchanged")
             return (latent,)
         return (_hold(who, latent, next_shot, tail_frames, drop_last, drop_first, hold_audio, audio_drop_first,
                       audio_feather_ticks, at_end=True),)
@@ -598,9 +599,9 @@ class H3ClownShotCounter:
         else:
             last = self._saved_shot(latent_prefix)
             shot = last + 1
-            print(f"[Geiru Shot Counter] count saved latents: last saved clip {last} -> shot {shot}")
+            logging.info(f"[Geiru Shot Counter] count saved latents: last saved clip {last} -> shot {shot}")
             if last == 0 and self._auto_mode_only(latent_prefix):
-                print("[Geiru Shot Counter] only auto-mode saves found (name_00001_.safetensors): those numbers restart "
+                logging.warning("[Geiru Shot Counter] only auto-mode saves found (name_00001_.safetensors): those numbers restart "
                       "every run, so they aren't counted - starting at shot 1. Use manual numbering on Save Latent "
                       "(or the classic counter) to count shots.")
         return {"ui": {"clown_shot": [shot], "clown_classic": [bool(use_classic_counter)]},
@@ -621,7 +622,7 @@ try:
         except Exception as e:
             return _web.json_response({"error": str(e)}, status=400)
 except Exception as _e:
-    print(f"[clown nodes] saved_shot route not registered: {_e}")
+    logging.warning(f"[Geiru Shot Counter] saved_shot route not registered: {_e}")
 
 
 NODE_CLASS_MAPPINGS = {

@@ -1,5 +1,6 @@
 # Geiru Context Suite (was Clown Context Suite). Only the names you see changed: the internal node names (H3Clown...)
 # are the same, so workflows saved with the old names still load.
+import logging
 from .nodes import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
 from .clown_chain import NODE_CLASS_MAPPINGS as _CHAIN_NODES, NODE_DISPLAY_NAME_MAPPINGS as _CHAIN_NAMES
 from .clown_keyframe import NODE_CLASS_MAPPINGS as _KEY_NODES, NODE_DISPLAY_NAME_MAPPINGS as _KEY_NAMES
@@ -10,7 +11,7 @@ try:
     from .window_director import NODE_CLASS_MAPPINGS as _WD_NODES, NODE_DISPLAY_NAME_MAPPINGS as _WD_NAMES
     _HW_NODES, _HW_NAMES = {**_HW_NODES, **_WD_NODES}, {**_HW_NAMES, **_WD_NAMES}
 except Exception as _e:  # an older ComfyUI (no MiniMax H3 context windows) shouldn't stop the rest of the pack loading
-    print(f"[Geiru Context Suite] Geiru Hybrid Windows / Window Director not loaded (update ComfyUI): {_e}")
+    logging.warning(f"[Geiru Context Suite] Geiru Hybrid Windows / Window Director not loaded (update ComfyUI): {_e}")
     _HW_NODES, _HW_NAMES = {}, {}
 
 # Geiru Save / Load Latent are copies of nikodemon's Motion Context Save / Load Latent (same file format).

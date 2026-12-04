@@ -1210,7 +1210,7 @@ class H3ClownHybridWindows:
         handler.ka_settings = {"keystone_attention": ka_on, "balance": float(balance), "blocks": _ranges(ka_blocks),
                                "take_from": "whole pie" if ka_whole else "context slice"}
         if keystone_attention and not keystone_swap:
-            print(f"[{WHO}] keystone_attention needs keystone_swap on - left off")
+            logging.warning(f"[{WHO}] keystone_attention needs keystone_swap on - left off")
         if ka_on:
             def anchors(lt, _h=handler):
                 if _h.only_window is None or not _h.ka_slot:
@@ -1231,7 +1231,7 @@ class H3ClownHybridWindows:
                                _clown_sampler_sample)
         m.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, "ClownHybridWindows_outer_sample",
                                _clown_outer_sample)
-        print(f"[{WHO}] window {length} latents, overlap {overlap}: steps 1-{switch_step} window by window, then blended"
+        logging.info(f"[{WHO}] window {length} latents, overlap {overlap}: steps 1-{switch_step} window by window, then blended"
               + (", finished handoff" if finished_handoff else "") + ((", keystone" + (f" from step {int(keystone_step) + 1}" if int(keystone_step) > 0 else ""))
                                                    if keystone_swap else "")
               + (f", capstone from step {int(capstone_step) + 1}" if back_capstone else "")

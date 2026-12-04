@@ -13,6 +13,7 @@ Changes from the original (GPL-3.0 section 5a):
 The buttons themselves live in web/clown_chain.js (also a renamed copy).
 """
 import gc
+import logging
 import os
 import re
 from functools import wraps
@@ -101,7 +102,7 @@ def _clear_clip_slots(latent_path, prefix=None):
             os.remove(fp)
         removed += 1
     if removed:
-        print(f"[Clown Chain] cleared {removed} chain slot(s) from {folder}")
+        logging.info(f"[Geiru Chain] cleared {removed} chain slot(s) from {folder}")
     return removed
 
 

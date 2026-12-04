@@ -18,6 +18,8 @@ Needs Geiru Keystone in front (its av_latent goes into `latent`). Follows Geiru 
 degradation_protection switch: off = pass through, like Keystone / Late Lock / Context Noise.
 """
 
+import logging
+
 from .geiru_balanced_attention import (BLOCK_MODES, KEY, LIGHTING_BLOCKS, TAKE_FROM, WHO, _ranges,
                                        add_keystone_attention, parse_blocks)
 
@@ -77,19 +79,19 @@ class GeiruKeystoneAttention:
         if not enabled or abs(balance - 1.0) < 1e-6:
             return (model,)
         if isinstance(latent, dict) and latent.get("geiru_protection", True) is False:
-            print(f"[{WHO}] degradation protection off - passing through")
+            logging.info(f"[{WHO}] degradation protection off - passing through")
             return (model,)
         slots = sorted(set(int(s) for s in (latent.get("clown_keyframe_slots") or []))) if isinstance(latent, dict) else []
         has_back = isinstance(latent, dict) and latent.get("clown_keyframe_back") is not None
         if not slots and not has_back:
-            print(f"[{WHO}] no keystone on this shot (first shot, Keystone off or not in front) - passing through")
+            logging.info(f"[{WHO}] no keystone on this shot (first shot, Keystone off or not in front) - passing through")
             return (model,)
 
         chosen = parse_blocks(LIGHTING_BLOCKS if block_mode == "lighting blocks" else blocks)
         if not chosen:
-            print(f"[{WHO}] no blocks given - passing through")
+            logging.info(f"[{WHO}] no blocks given - passing through")
             return (model,)
-        print(f"[{WHO}] balance x{float(balance):g} on {len(chosen)} blocks ({block_mode}): {_ranges(chosen)}"
+        logging.info(f"[{WHO}] balance x{float(balance):g} on {len(chosen)} blocks ({block_mode}): {_ranges(chosen)}"
               f"{', taken from the whole pie' if whole else ''}")
 
         def anchors(lt):

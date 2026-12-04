@@ -718,7 +718,7 @@ class GeiruWindowDirector:
                                                     "preview": preview if preview in PREVIEWS else PREVIEWS[0],
                                                     "bypass_blend": bool(bypass_blend),
                                                     "keep_late_steps": bool(keep_late_steps)}
-        print(f"[{WHO}] '{run_name}': {action}" + (f" window {rewind_to_window}" if action in ("rewind", "replace") else ""))
+        logging.info(f"[{WHO}] '{run_name}': {action}" + (f" window {rewind_to_window}" if action in ("rewind", "replace") else ""))
         return (m,)
 
 

@@ -38,6 +38,15 @@ def test_module_imports_with_node_mappings(name):
         assert callable(getattr(cls, cls.FUNCTION))
 
 
+def test_the_pack_logs_instead_of_printing():
+    """R7: console lines go through logging (with a [Geiru ...] prefix, checked on every test's lines in conftest),
+    so they can be filtered. No print() left in the pack's modules."""
+    import re
+    for path in sorted(REPO.glob("*.py")):          # the pack's modules (tools/ are command-line scripts)
+        src = path.read_text(encoding="utf-8")
+        assert not re.search(r"(?<![\w.])print\(", src), f"{path.name} still prints"
+
+
 def test_helper_module_imports():
     mod = load("geiru_balanced_attention")
     assert callable(mod.add_keystone_attention)

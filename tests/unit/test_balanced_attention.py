@@ -19,7 +19,7 @@ import pytest
 import torch
 from torch import nn
 
-from _harness import REAL_COMFY, load, make_patcher
+from _harness import load, logged, make_patcher, REAL_COMFY
 
 ba = load("geiru_balanced_attention")
 ka = load("keystone_attention")
@@ -419,27 +419,27 @@ def test_without_the_override_stock_blocks_use_the_copy(mod, monkeypatch):
     assert calls == []                                             # H3's forward didn't run: the copy did
 
 
-def test_capability_check_passes_through(monkeypatch, capsys):
+def test_capability_check_passes_through(monkeypatch, caplog):
     """Neither way fits this ComfyUI: the node passes through with a message, before any sampling."""
     monkeypatch.setattr(ba, "_override_reaches", lambda attn: False)
     monkeypatch.setattr(ba.comfy.quant_ops, "ck", types.SimpleNamespace())
     m = make_patcher(make_model(make_attention()))
     assert ka.GeiruKeystoneAttention().patch(m, {"clown_keyframe_slots": [0]}, 20.0, "custom blocks", "0",
                                              True)[0] is m
-    assert "so the balance isn't added" in capsys.readouterr().out
+    assert "so the balance isn't added" in logged(caplog)
     m2 = m.clone()
     assert hybrid_patch(m2, 20.0, lambda lt: [0]) is None
     assert FORWARD not in m2.object_patches and not m2.get_wrappers(pe.WrappersMP.DIFFUSION_MODEL, HYBRID.KEY)
 
 
-def test_a_patched_block_needs_the_copy(monkeypatch, capsys):
+def test_a_patched_block_needs_the_copy(monkeypatch, caplog):
     """A forward from another node can only take the balance through the copy; without it, that block is left out."""
     attn = make_attention()
     m = make_patcher(make_model(attn))
     m.add_object_patch(FORWARD, types.MethodType(non_comfy_forward("other_attention"), attn))
     monkeypatch.setattr(ba.comfy.quant_ops, "ck", None)
     assert hybrid_patch(m.clone(), 20.0, lambda lt: [0]) is None
-    assert "doesn't fit this ComfyUI" in capsys.readouterr().out
+    assert "doesn't fit this ComfyUI" in logged(caplog)
 
 
 def test_override_probe():
@@ -552,12 +552,12 @@ def test_node_passes_through(kw, latent):
     assert ka.GeiruKeystoneAttention().patch(m, latent, **args)[0] is m
 
 
-def test_node_on_a_model_that_is_not_h3(capsys):
+def test_node_on_a_model_that_is_not_h3(caplog):
     m = make_patcher(nn.Module())
     m.model.diffusion_model = nn.Module()
     assert ka.GeiruKeystoneAttention().patch(m, {"clown_keyframe_slots": [0]}, 20.0, "custom blocks", "0",
                                              True)[0] is m
-    assert "[Geiru Keystone Attention] model doesn't look like MiniMax H3" in capsys.readouterr().out
+    assert "[Geiru Keystone Attention] model doesn't look like MiniMax H3" in logged(caplog)
     m2 = m.clone()
     assert hybrid_patch(m2, 20.0, lambda lt: [0]) is None        # nothing added to the model
     assert FORWARD not in m2.object_patches and not m2.get_wrappers(pe.WrappersMP.DIFFUSION_MODEL, HYBRID.KEY)
@@ -569,12 +569,12 @@ def test_lighting_blocks_beyond_the_model_are_skipped():
     assert m2 is not m and not m2.object_patches
 
 
-def test_sits_on_top_of_another_patch(capsys):
+def test_sits_on_top_of_another_patch(caplog):
     attn = make_attention()
     m = make_patcher(make_model(attn))
     m.add_object_patch(FORWARD, types.MethodType(non_comfy_forward("my_patch"), attn))
     m2 = patch(NODE, m, 20.0, False)
-    assert "my_patch" in capsys.readouterr().out
+    assert "my_patch" in logged(caplog)
     x = tokens()
     assert torch.allclose(run_block(m2, x, {}), stock(attn, x))    # off-calls go to the earlier patch
 

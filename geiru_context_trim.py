@@ -21,6 +21,8 @@ by about 8 ms and that adds up down a chain. That part follows the Trim
 node in NikoDemon80's ComfyUI-H3-Motion-Context (GPL-3.0).
 """
 
+import logging
+
 import torch
 
 from .nodes import CATEGORY
@@ -97,13 +99,13 @@ class GeiruH3ContextTrimExperimental:
             # (keeping its end too would repeat drop_last frames at every join from there on).
             is_first, is_last = shot <= first, last != 0 and shot == last
             where = "first clip" if is_first else ("last clip" if is_last else "middle clip")
-            print(f"[{WHO}] shot {shot} of {first}..{last if last else '?'}: {where}")
+            logging.info(f"[{WHO}] shot {shot} of {first}..{last if last else '?'}: {where}")
             if last != 0 and shot > last:
-                print(f"[{WHO}] warning: shot {shot} is past last_shot {last}, so its end is cut. Shot {last} kept "
+                logging.warning(f"[{WHO}] shot {shot} is past last_shot {last}, so its end is cut. Shot {last} kept "
                       f"its end, and the join after it repeats {drop} frames. Raise last_shot, or set it to 0 "
                       "when the chain's length isn't known.")
         else:
-            print(f"[{WHO}] no shot_number: cutting both ends (connect your Shot Counter so the first "
+            logging.info(f"[{WHO}] no shot_number: cutting both ends (connect your Shot Counter so the first "
                   "and last clip keep theirs)")
         head = 0 if is_first else held
         tail = 0 if is_last else drop
@@ -128,7 +130,7 @@ class GeiruH3ContextTrimExperimental:
             note = f"; sound {want / sr:.4f}s for {keep / float(fps):.4f}s of picture"
             if pad:
                 note += f", sound padded {pad} samples of silence"
-        print(f"[{WHO}] kept frames {head}..{total - tail - 1} of {total} (cut {head} off the front, "
+        logging.info(f"[{WHO}] kept frames {head}..{total - tail - 1} of {total} (cut {head} off the front, "
               f"{tail} off the end){note}")
         return (out_images, out_audio, head, tail, tail_images, tail_audio)
 
