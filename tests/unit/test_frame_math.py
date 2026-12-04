@@ -55,10 +55,10 @@ def test_drop_blocks(value, blocks):
 
 
 def test_drop_fl_returns_earlier_then_later(capsys):
-    assert nodes._drop_fl(17, 0, 39, "t") == (0, 1)      # drop_last -> later blocks
-    assert nodes._drop_fl(0, 17, 39, "t") == (1, 0)      # drop_first -> earlier blocks
+    assert nodes._drop_fl(17, 0, "t") == (0, 1)      # drop_last -> later blocks
+    assert nodes._drop_fl(0, 17, "t") == (1, 0)      # drop_first -> earlier blocks
     assert capsys.readouterr().out == ""
-    assert nodes._drop_fl(20, 0, 39, "t") == (0, 1)
+    assert nodes._drop_fl(20, 0, "t") == (0, 1)
     assert "not a multiple of 17" in capsys.readouterr().out
 
 
