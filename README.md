@@ -4,6 +4,8 @@ ComfyUI nodes for long MiniMax H3 videos without the quality slowly falling apar
 
 > Formerly the **Clown Context Suite** (renamed to avoid mix-ups with ClownsharkBatwing's [RES4LYF](https://github.com/ClownsharkBatwing/RES4LYF) nodes). Old workflows still load.
 
+What changed in each version: [CHANGELOG.md](CHANGELOG.md).
+
 ## Credits
 
 This suite builds on other people's work. All credit to them:
