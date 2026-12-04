@@ -37,8 +37,8 @@ def _ramp(latent, strength, skip_first, shape):
     if vm.shape != video.shape:
         return latent, {}, (f"the noise mask {tuple(vm.shape)} doesn't match the video latent {tuple(video.shape)}: "
                             "check what's wired between Geiru Context and here")
-    T = int(video.shape[2])
-    held = [t for t in range(T) if float(vm[:, :, t:t + 1].max()) < 0.5]
+    # one reduction (and one GPU sync) for all latents, not one per latent
+    held = (vm.amax(dim=(0, 1, 3, 4)) < 0.5).nonzero().flatten().tolist()
     if not held:
         return latent, {}, "nothing held (first shot, or no Geiru Context before it)"
     if skip_first and held[0] == 0:

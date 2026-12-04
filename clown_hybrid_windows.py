@@ -51,7 +51,8 @@ KA_TAKE_FROM = ["context slice", "whole pie"]
 CATEGORY = "Geiru Context Suite"
 WHO = "Geiru Hybrid Windows"
 PROGRESS_DIR = "geiru_hybrid_progress"     # in ComfyUI's output folder
-PROGRESS_FILE = "crash_protection.pt"
+PROGRESS_RUN = "crash_protection"          # in it: progress.pt, plus one file per window with only the latents it made
+LEGACY_FILE = "crash_protection.pt"        # 1.1.x saved the whole video after every window in this one file
 
 
 def _free_vram():
@@ -89,15 +90,28 @@ def _with_room(fn, like=None):
     return fn()
 
 
-def _progress_path():
+def _progress_root():
     try:
         import folder_paths
         base = folder_paths.get_output_directory()
     except Exception:
         base = "output"
-    d = os.path.join(base, PROGRESS_DIR)
-    os.makedirs(d, exist_ok=True)
-    return os.path.join(d, PROGRESS_FILE)
+    return os.path.join(base, PROGRESS_DIR)
+
+
+def _progress_dir(make=True):
+    d = os.path.join(_progress_root(), PROGRESS_RUN)
+    if make:
+        os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _manifest_path():
+    return os.path.join(_progress_dir(), "progress.pt")
+
+
+def _window_path(wi):
+    return os.path.join(_progress_dir(), f"window_{int(wi):03d}.pt")
 
 
 def _tensor_sig(t):
@@ -144,17 +158,24 @@ def _cpu(t):
     return None if t is None else t.detach().to("cpu")
 
 
-def _save_progress(run_id, **data):
-    path = _progress_path()
-    tmp = path + ".tmp"
-    torch.save({"run_id": run_id, **data}, tmp)
-    os.replace(tmp, path)
+def _save_atomic(obj, path):
+    torch.save(obj, path + ".tmp")
+    os.replace(path + ".tmp", path)
+
+
+def _save_progress(run_id, wi, window, **state):
+    """Crash protection after window wi: that window's own latents (window: idx / st / pins per stream), then the
+    manifest that counts it. The manifest goes last, so a crash in between leaves the one before, which doesn't."""
+    _save_atomic(window, _window_path(wi))
+    path = _manifest_path()
+    _save_atomic({"run_id": run_id, **state}, path)
     return path
 
 
 def _load_progress(run_id):
-    """The saved progress of this exact run if it crashed partway, else None."""
-    path = _progress_path()
+    """The saved progress of this exact run if it crashed partway, else None. "windows" holds each finished
+    window's own latents, in order."""
+    path = _manifest_path()
     if not os.path.isfile(path):
         return None
     try:
@@ -165,28 +186,68 @@ def _load_progress(run_id):
     if data.get("run_id") != run_id:
         logging.info(f"[{WHO}] crash protection: the saved progress is from a different run - starting from the beginning")
         return None
+    try:
+        data["windows"] = [torch.load(_window_path(wi), map_location="cpu", weights_only=True)
+                           for wi in range(int(data["next_window"]))]
+    except Exception as e:
+        logging.warning(f"[{WHO}] crash protection: a saved window is missing or can't be read ({e}) - starting "
+                        f"from the beginning")
+        return None
     return data
 
 
+def _apply_progress(saved, st, pins, done, dims):
+    """Put the saved windows' latents back into the fresh start state (in place), in the order they were made."""
+    for w in saved["windows"]:
+        for mi, new in enumerate(w["idx"]):
+            if not new:
+                continue
+            sl = _ix(dims[mi], new)
+            st[mi][sl] = w["st"][mi].to(device=st[mi].device, dtype=st[mi].dtype)
+            pins[mi][sl] = w["pins"][mi].to(device=pins[mi].device, dtype=pins[mi].dtype)
+            done[mi].update(new)
+
+
 def _progress_for(h, run_id):
-    """The saved progress to pick up for this run, or None. With crash protection off, a file a crashed run left
+    """The saved progress to pick up for this run, or None. With crash protection off, progress a crashed run left
     behind is removed (nothing else would ever remove it)."""
     if not getattr(h, "crash_protection", True):
-        if os.path.isfile(_progress_path()):
+        if _has_progress():
             _clear_progress()
             logging.info(f"[{WHO}] crash protection is off: removed the progress a crashed run left behind")
         return None
+    legacy = os.path.join(_progress_root(), LEGACY_FILE)
+    if os.path.isfile(legacy):
+        _remove(legacy)
+        logging.info(f"[{WHO}] crash protection: removed progress saved by an older version (it was saved "
+                     f"differently, so it can't be picked up)")
     return _load_progress(run_id)
 
 
+def _has_progress():
+    d = _progress_dir(make=False)
+    return os.path.isfile(os.path.join(_progress_root(), LEGACY_FILE)) or (os.path.isdir(d) and bool(os.listdir(d)))
+
+
+def _remove(f):
+    try:
+        if os.path.isfile(f):
+            os.remove(f)
+    except Exception as e:
+        logging.warning(f"[{WHO}] crash protection: couldn't remove {f}: {e}")
+
+
 def _clear_progress():
-    path = _progress_path()
-    for f in (path, path + ".tmp"):
-        try:
-            if os.path.isfile(f):
-                os.remove(f)
-        except Exception as e:
-            logging.warning(f"[{WHO}] crash protection: couldn't remove {f}: {e}")
+    legacy = os.path.join(_progress_root(), LEGACY_FILE)
+    for f in (legacy, legacy + ".tmp"):
+        _remove(f)
+    d = _progress_dir(make=False)
+    if os.path.isdir(d):
+        for f in os.listdir(d):
+            if f.endswith((".pt", ".pt.tmp")):
+                _remove(os.path.join(d, f))
+
+
 HYBRID = "hybrid"
 
 
@@ -710,8 +771,10 @@ def _hybrid(executor, guider, sigmas, extra_args, callback, noise, latent_image,
         return one_window(sigmas[ks:b + 1], wi, mid, slot, slot_src)
 
     def keep(wi, out, x0):
+        made[wi] = []
         for mi in range(len(shapes)):
             new = [i for i in per_window[wi][mi] if i not in done[mi]]
+            made[wi].append(new)
             if new:
                 sl = _ix(dims[mi], new)
                 st[mi][sl] = out[mi][sl].to(st[mi].dtype)
@@ -723,11 +786,10 @@ def _hybrid(executor, guider, sigmas, extra_args, callback, noise, latent_image,
     run_id = _run_id(extra_args, shapes, sigmas, windows, k, h, latent_image, denoise_mask)
     start = 0
     saved = _progress_for(h, run_id)
+    made = {}                                   # window -> the latents it made (what crash protection saves)
     if saved is not None:
         dev = st[0].device
-        st = [t.to(device=dev, dtype=p.dtype) for t, p in zip(saved["st"], st)]
-        pins = [t.to(device=dev, dtype=p.dtype) for t, p in zip(saved["pins"], pins)]
-        done = [set(d) for d in saved["done"]]
+        _apply_progress(saved, st, pins, done, dims)
         key_src = None if saved["key_src"] is None else saved["key_src"].to(device=dev, dtype=st[0].dtype)
         cap_src = None if saved["cap_src"] is None else saved["cap_src"].to(device=dev, dtype=st[0].dtype)
         start = int(saved["next_window"])
@@ -738,11 +800,17 @@ def _hybrid(executor, guider, sigmas, extra_args, callback, noise, latent_image,
                      f"blended finish")
 
     def checkpoint(next_window):
+        """Save window next_window - 1: only the latents it made (st and pins), not the whole video."""
         if not h.crash_protection:
             return
+        wi = next_window - 1
+        idx = made.pop(wi, None) or [[] for _ in shapes]
+        window = {"idx": idx, "st": [], "pins": []}
+        for mi, new in enumerate(idx):              # indexing with a list copies just those latents
+            window["st"].append(_cpu(st[mi][_ix(dims[mi], new)]) if new else torch.zeros(0))
+            window["pins"].append(_cpu(pins[mi][_ix(dims[mi], new)]) if new else torch.zeros(0))
         try:
-            path = _save_progress(run_id, st=[_cpu(t) for t in st], pins=[_cpu(t) for t in pins],
-                                  done=[sorted(d) for d in done], key_src=_cpu(key_src), cap_src=_cpu(cap_src),
+            path = _save_progress(run_id, wi, window, key_src=_cpu(key_src), cap_src=_cpu(cap_src),
                                   next_window=next_window, **{"pass": counter["pass"]})
             logging.info(f"[{WHO}] crash protection: progress saved after window {next_window} ({path})")
         except Exception as e:
@@ -776,6 +844,8 @@ def _hybrid(executor, guider, sigmas, extra_args, callback, noise, latent_image,
             h.capstone = None
             h.only_window, h.window_subset, h.mask_conds = None, None, None
 
+    if saved is None and h.crash_protection:
+        _clear_progress()                       # another run's windows must never be mixed into this one's
     try:
         for wi, idxs in enumerate(windows):
             if wi < start:
@@ -993,12 +1063,12 @@ class H3ClownHybridWindows:
                                                         "the keystone is taken once, when window 1 is made, so changing "
                                                         "this later does nothing for that take."}),
                 "crash_protection": ("BOOLEAN", {"default": True,
-                                                 "tooltip": "Saves the progress after every window to "
-                                                            "output/geiru_hybrid_progress/crash_protection.pt and clears "
+                                                 "tooltip": "Saves each window's new latents to "
+                                                            "output/geiru_hybrid_progress/crash_protection/ and clears "
                                                             "unused GPU memory between windows. If ComfyUI crashes or runs "
                                                             "out of memory, press Run again on the same run (same seed, "
                                                             "prompts, size, length and settings) and it picks up from the "
-                                                            "last saved window. The file is deleted when the run finishes. "
+                                                            "last saved window. The files are deleted when the run finishes. "
                                                             "It can't see a changed LoRA, turbo or sampler: change the seed "
                                                             "if you change those after a crash."}),
                 # advanced: tucked away until "show advanced inputs" is opened on the node

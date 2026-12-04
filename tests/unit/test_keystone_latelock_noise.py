@@ -384,3 +384,138 @@ def test_noise_then_keystone_keeps_both_originals():
     lat, _ = noise.H3ClownContextNoise().noise(context_output(), model=None)
     out, m = graft(lat)
     assert sorted(out["clown_keyframe_originals"]) == [0, 1, 2, 3, 4, 5]
+
+
+# ---------------------------------------------------------------- P4: one restore wrapper for all nodes
+
+def _stacked(wrappers, run):
+    """Run wrappers as ComfyUI does (WrapperExecutor: the first-added wrapper is outermost)."""
+    def call(i, *args, **kwargs):
+        if i == len(wrappers):
+            return run(*args, **kwargs)
+        return wrappers[i](lambda *a, **k: call(i + 1, *a, **k), *args, **kwargs)
+    return lambda *args, **kwargs: call(0, *args, **kwargs)
+
+
+def test_merged_restore_matches_stacked_wrappers():
+    """Layers that disagree on a slot, and one whose latent doesn't fit, come out as separate wrappers did."""
+    v, a = split(av_latent(T, A))
+    x, shapes = comfy.utils.pack_latents([v, a])
+    full = lambda val: torch.full((1, 24, 1, 4, 6), float(val))   # noqa: E731
+    layers = [({0: full(7), 2: full(8), 4: torch.zeros(1, 24, 1, 9, 9)}, "Geiru Context Noise"),
+              ({0: full(9), 4: full(10)}, "Geiru Keystone"),
+              ({1: full(11)}, "Geiru Late Lock")]
+    stacked = _stacked([kf._restore_wrapper(o, w) for o, w in layers], lambda **k: x.clone())(latent_shapes=shapes)
+    merged = kf._restore_wrapper(layers, "Geiru Late Lock")(lambda **k: x.clone(), latent_shapes=shapes)
+    assert torch.equal(merged, stacked)
+    ov, _ = comfy.utils.unpack_latents(merged, shapes)
+    assert ov[0, 0, :5, 0, 0].tolist() == [7.0, 11.0, 8.0, 3.0, 10.0]
+
+
+def test_noise_keystone_late_lock_share_one_restore(capsys):
+    """Context Noise -> Keystone -> Late Lock: one wrapper (one unpack / clone / pack) holding all three, which
+    restores exactly what the three stacked wrappers of 1.1.x did."""
+    lat, m = noise.H3ClownContextNoise().noise(context_output(), True, 1.0, "linear", False, model=make_patcher())
+    lat, m = graft(lat, model=m)
+    m, lat = kf.H3ClownLateLock().patch(m, lat, 4, kf.LOCK_SLOTS[1])
+    (w,) = wrappers_of(m, OUTER, kf.RESTORE_KEY)
+    assert [who for _, who in w._geiru_layers] == ["Geiru Context Noise", "Geiru Keystone", "Geiru Late Lock"]
+    v, a = split(av_latent(T, A, video_offset=-50.0))
+    x, shapes = comfy.utils.pack_latents([v, a])
+    stacked = [kf._restore_wrapper(o, who) for o, who in w._geiru_layers]
+    want = _stacked(stacked, lambda **k: x.clone())(latent_shapes=shapes)
+    capsys.readouterr()
+    got = w(lambda **k: x.clone(), latent_shapes=shapes)
+    assert torch.equal(got, want)
+    assert "[Geiru Context Noise] put the original latent(s)" in capsys.readouterr().out
+
+
+def test_restore_leaves_wrappers_it_did_not_make():
+    m = make_patcher()
+    foreign = lambda executor, *a, **k: executor(*a, **k)   # noqa: E731
+    m.add_wrapper_with_key(OUTER, kf.RESTORE_KEY, foreign)
+    m2 = kf._add_restore(m, {"clown_keyframe_originals": {0: torch.zeros(1)}}, "t")
+    ws = wrappers_of(m2, OUTER, kf.RESTORE_KEY)
+    assert ws[0] is foreign and len(ws) == 2
+    assert wrappers_of(m, OUTER, kf.RESTORE_KEY) == [foreign]          # the model passed in is never changed
+
+
+# ---------------------------------------------------------------- P3: the source clip is loaded once
+
+def _loader(stamps, calls):
+    class MCLoad:
+        FUNCTION = "load_it"
+
+        @classmethod
+        def IS_CHANGED(cls, latent_path, clip_index):
+            return stamps[0]
+
+        def load_it(self, latent_path, clip_index):
+            calls.append((latent_path, clip_index))
+            return (av_latent(T, A, video_offset=SRC + len(calls)), clip_index, clip_index + 1)
+    return MCLoad
+
+
+def test_source_clip_loaded_once_until_it_changes(monkeypatch):
+    kf._SOURCE.clear()
+    stamps, calls = ["clip_00001:1"], []
+    fake = types.ModuleType("nodes")
+    fake.NODE_CLASS_MAPPINGS = {"MiniMaxH3MotionContextLoadLatent": _loader(stamps, calls)}
+    monkeypatch.setitem(sys.modules, "nodes", fake)
+    for shot in (2, 3, 4):
+        out, _ = graft(context_output(), keyframe=None, latent_folder="chain", shot_number=shot)
+        assert v0(out)[0].item() == SRC + 1
+    assert calls == [("chain", 1)]
+    stamps[0] = "clip_00001:2"                                     # re-rolled
+    out, _ = graft(context_output(), keyframe=None, latent_folder="chain", shot_number=5)
+    assert v0(out)[0].item() == SRC + 2 and len(calls) == 2
+    graft(context_output(), keyframe=None, latent_folder="chain", shot_number=5, source_clip=2)
+    assert calls[-1] == ("chain", 2)                                # another clip: loaded
+
+
+@pytest.mark.parametrize("stamp", [float("nan"), None])
+def test_source_clip_not_kept_when_the_loader_cant_tell(monkeypatch, stamp):
+    kf._SOURCE.clear()
+    calls = []
+    cls = _loader([stamp], calls)
+    if stamp is None:
+        del cls.IS_CHANGED
+    fake = types.ModuleType("nodes")
+    fake.NODE_CLASS_MAPPINGS = {"MiniMaxH3MotionContextLoadLatent": cls}
+    monkeypatch.setitem(sys.modules, "nodes", fake)
+    for _ in range(2):
+        graft(context_output(), keyframe=None, latent_folder="chain")
+    assert len(calls) == 2
+
+
+def test_source_clip_from_geiru_load_latent_reloads_after_a_re_roll(out_dirs, monkeypatch):
+    kf._SOURCE.clear()
+    monkeypatch.setitem(sys.modules, "nodes", types.ModuleType("nodes"))
+    sys.modules["nodes"].NODE_CLASS_MAPPINGS = {}
+    reads, real = [], io._st_load
+    monkeypatch.setattr(io, "_st_load", lambda p: reads.append(p) or real(p))
+    path = io.GeiruSaveLatent().save(source_clip(), "chain/clip", clip_index=1)
+    for _ in range(3):
+        out, _ = graft(context_output(), keyframe=None, latent_folder="chain")
+        assert v0(out)[0].item() == SRC
+    assert len(reads) == 1
+    io.GeiruSaveLatent().save(av_latent(T, A, video_offset=SRC * 2), "chain/clip", clip_index=1)
+    out, _ = graft(context_output(), keyframe=None, latent_folder="chain")
+    assert len(reads) == 2 and v0(out)[0].item() == SRC * 2
+    assert path is not None
+
+
+# ---------------------------------------------------------------- P6: held latents found in one go
+
+def test_held_latents_match_the_per_latent_check():
+    lat = context_output()
+    vm, am = split(lat, "noise_mask")
+    vm = vm.clone()
+    vm[:, :, 9] = 0.49                                              # below 0.5 everywhere: held
+    vm[:, :, 10] = 0.0
+    vm[0, 3, 10, 1, 2] = 0.6                                        # one value at 0.5 or more: not held
+    lat = dict(lat, noise_mask=type(lat["noise_mask"])((vm, am)))      # NestedTensor, like Geiru Context's
+    old = [t for t in range(vm.shape[2]) if float(vm[:, :, t:t + 1].max()) < 0.5]   # the 1.1.x check
+    assert old == [0, 1, 2, 3, 4, 5, 6, 9]
+    _, values, _ = noise._ramp(lat, 1.0, False, "linear")
+    assert list(values) == old[:-1]                                 # the last held latent gets no noise (the join)

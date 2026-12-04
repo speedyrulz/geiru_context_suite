@@ -436,13 +436,15 @@ class H3BlockTailAnchorExperimental:
             "latent": ("LATENT", {"tooltip": "Starting AV latent that goes into the sampler."}),
             "tail_frames": ("INT", {"default": 39, "min": 5, "max": 124, "step": 17, "round": 1,
                                     "tooltip": "Window in frames: this shot's last tail_frames frames line up with the "
-                                               "source's frames 0..tail_frames-1."}),
-            "drop_last": ("INT", {"default": 17, "min": 0, "max": 4096, "step": 17,
+                                               "source's frames 0..tail_frames-1. Keep it the same as Context Trim's "
+                                               "overlap_frames, or the join repeats or skips frames."}),
+            "drop_last": ("INT", {"default": 0, "min": 0, "max": 4096, "step": 17,
                                    "tooltip": "Frames dropped from the END (last frames) (the end of this shot) and generated freely, "
                                               + DROP_TIP + " 39 with 17 -> source 0-21 held in this shot's 204-225; 226-242 free."}),
-            "drop_first": ("INT", {"default": 0, "min": 0, "max": 4096, "step": 17,
+            "drop_first": ("INT", {"default": 17, "min": 0, "max": 4096, "step": 17,
                                   "tooltip": "Frames dropped from the BEGINNING (the earliest frames of the window) and generated freely, "
-                                             + DROP_TIP + " 39 with 17 -> source 17-38 held in this shot's 221-242; 204-220 free."}),
+                                             + DROP_TIP + " 39 with 17 (the default) -> source 17-38 held in this shot's 221-242; "
+                                             "204-220 free, so the shot leads into the held frames."}),
             "hold_audio": ("BOOLEAN", {"default": True,
                                        "tooltip": "Hold the source's audio over the pinned video. Off = video only, audio is regenerated."}),
         }
@@ -475,7 +477,7 @@ class H3BlockTailAnchorExperimental:
             out["geiru_anchored"] = True       # Keystone / Late Lock skip the capstone (it would sit in the same place)
         return (out,)
 
-    def _anchor(self, latent, tail_frames, drop_last=17, drop_first=0, hold_audio=True,
+    def _anchor(self, latent, tail_frames, drop_last=0, drop_first=17, hold_audio=True,
                audio_drop_first=0, audio_feather_ticks=0, next_shot=None, first_shot=1, shot_number=None, **_old):
         who = "Geiru Anchoring Experimental"
         if shot_number is not None and int(shot_number) <= int(first_shot):

@@ -27,8 +27,16 @@ import comfy.utils
 from .nodes import _split, _carry_masks, _pack, _has_samples, _frames_of, NestedTensor
 
 
+RESTORE_KEY = "clown_keystone_restore"
+
+
 def _restore_wrapper(originals, who):
-    """OUTER_SAMPLE wrapper: after sampling, put the latents Keystone replaced back into the output."""
+    """OUTER_SAMPLE wrapper: after sampling, put the latents Keystone replaced back into the output.
+    originals: {slot: latent}, or a list of (originals, who) layers, one per node, in the order the nodes ran. The
+    output is unpacked, cloned and packed once for all of them. The layers go back in the order separate wrappers
+    did (ComfyUI runs the first-added wrapper outermost): the last node's first, the first node's last."""
+    layers = list(originals) if isinstance(originals, list) else [(originals, who)]
+
     def wrapper(executor, *args, **kwargs):
         out = executor(*args, **kwargs)
         try:
@@ -36,18 +44,23 @@ def _restore_wrapper(originals, who):
             multi = shapes is not None and len(shapes) > 1
             parts = [p.clone() for p in comfy.utils.unpack_latents(out, shapes)] if multi else [out.clone()]
             v = parts[0]
-            done = []
-            for slot, t in originals.items():
-                if v.ndim == 5 and slot < v.shape[2] and t.shape[1] == v.shape[1] and t.shape[3:] == v.shape[3:]:
-                    v[:, :, slot:slot + 1] = t.to(device=v.device, dtype=v.dtype)
-                    done.append(slot)
+            notes = []
+            for orig, name in reversed(layers):
+                done = []
+                for slot, t in orig.items():
+                    if v.ndim == 5 and slot < v.shape[2] and t.shape[1] == v.shape[1] and t.shape[3:] == v.shape[3:]:
+                        v[:, :, slot:slot + 1] = t.to(device=v.device, dtype=v.dtype)
+                        done.append(slot)
+                if done:
+                    notes.append(f"[{name}] put the original latent(s) {done} back into the output")
             parts[0] = v
             out = comfy.utils.pack_latents(parts)[0] if multi else parts[0]
-            if done:
-                print(f"[{who}] put the original latent(s) {done} back into the output")
+            for note in notes:
+                print(note)
         except Exception as e:  # never lose a finished render over this
             print(f"[{who}] couldn't restore the original latent ({e}); output left as sampled")
         return out
+    wrapper._geiru_layers = layers
     return wrapper
 
 
@@ -111,12 +124,19 @@ def _set_tack(model, lat, start, who):
 
 
 def _add_restore(model, latent, who):
+    """The model with this node's restore added. Context Noise, Keystone and Late Lock each add one; they're kept in
+    a single wrapper, so the output is unpacked, cloned and packed once instead of once per node."""
     originals = latent.get("clown_keyframe_originals") if isinstance(latent, dict) else None
     if model is None or not originals:
         return model
     m = model.clone()
-    m.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, "clown_keystone_restore",
-                           _restore_wrapper(originals, who))
+    outer = comfy.patcher_extension.WrappersMP.OUTER_SAMPLE
+    old = list(m.get_wrappers(outer, RESTORE_KEY))
+    layers = [(originals, who)]
+    if all(hasattr(w, "_geiru_layers") for w in old):
+        layers = [layer for w in old for layer in w._geiru_layers] + layers
+        m.remove_wrappers_with_key(outer, RESTORE_KEY)
+    m.add_wrapper_with_key(outer, RESTORE_KEY, _restore_wrapper(layers, who))
     return m
 
 
@@ -125,9 +145,29 @@ def _protection_off(latent):
     return isinstance(latent, dict) and latent.get("geiru_protection", True) is False
 
 
+_SOURCE = {}          # the last source clip loaded from a folder: {"key": ..., "latent": ...}
+
+
+def _source_key(cls, folder, clip):
+    """What the loaded clip depends on: the loader, the folder, the clip and the loader's own IS_CHANGED (for Geiru
+    Load Latent the file's path and time). ComfyUI decides when to load a Load Latent again from the same value.
+    None (don't keep it) if the loader has no IS_CHANGED or can't tell."""
+    fn = getattr(cls, "IS_CHANGED", None)
+    if fn is None:
+        return None
+    try:
+        stamp = fn(latent_path=folder, clip_index=int(clip))
+    except Exception:
+        return None
+    if not isinstance(stamp, str):                 # NaN (always changed) or anything else: never kept
+        return None
+    return (getattr(cls, "__module__", ""), getattr(cls, "__qualname__", str(cls)), folder, int(clip), stamp)
+
+
 def _load_source(folder, clip, who):
     """Load clip `clip` from a chain's latent folder (clip N is saved as <prefix>_0000N), so source_clip picks the
-    latent by itself. Uses Motion Context's Load Latent when that pack is installed, else Geiru Load Latent."""
+    latent by itself. Uses Motion Context's Load Latent when that pack is installed, else Geiru Load Latent.
+    The clip is kept until its file changes, so a chain doesn't read the same source clip again for every shot."""
     cls = None
     try:
         import nodes as comfy_nodes
@@ -136,9 +176,16 @@ def _load_source(folder, clip, who):
         cls = None
     if cls is None:
         from .geiru_latent_io import GeiruLoadLatent as cls
+    key = _source_key(cls, folder, clip)
+    if key is not None and _SOURCE.get("key") == key:
+        print(f"[{who}] source clip {clip} from {folder} (unchanged since it was loaded)")
+        return dict(_SOURCE["latent"])
     inst = cls()
     out = getattr(inst, getattr(cls, "FUNCTION", "load"))(latent_path=folder, clip_index=int(clip))[0]
     print(f"[{who}] source clip {clip} loaded from {folder}")
+    _SOURCE.clear()
+    if key is not None and isinstance(out, dict):
+        _SOURCE.update(key=key, latent=dict(out))
     return out
 
 

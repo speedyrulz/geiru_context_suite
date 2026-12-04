@@ -140,6 +140,7 @@ Context Noise, Keystone and Late Lock each **append** another `OUTER_SAMPLE` wra
 
 ### P5 (Low): Load Latent double-allocates
 `data.pop("video").contiguous().clone()` copies tensors that `safetensors.load_file` has just allocated. Drop the `.clone()`.
+- **Not done (1.2.0):** wrong premise. safetensors 0.8's `load_file` maps the file, so its tensors are the file's memory and the clone is the only real copy. It lets a re-roll replace the clip file (Windows can't replace a mapped file) and keeps a later write to the file from changing a loaded latent. A test now fails if the clone is dropped.
 
 ### P6 (Low): One GPU sync per latent when finding held frames
 `[t for t in range(T) if float(vm[:, :, t:t+1].max()) < 0.5]` performs one GPU-to-CPU sync per latent. Replace it with a single `vm.amax(dim=(0, 1, 3, 4)) < 0.5`.
@@ -149,6 +150,7 @@ Context Noise, Keystone and Late Lock each **append** another `OUTER_SAMPLE` wra
 - For SDE/ancestral samplers, full-length noise is drawn every step to stay bit-exact (`:642-648`).
 
 Both cost a few hundred MB of GPU memory traffic per call on long videos. The model call probably dominates, so **measure first**. If it matters, slice the conds and payload per window instead of widening.
+- **Measured (1.2.0), left as is.** On an RTX 5060 Ti (16 GB), the same code at 2-minute 720p (850 latents, a 295 MB full-length latent, a 37-latent window) takes 2.3 ms to widen and 0.1 ms to cut back per model call. The full-length noise takes 0.8 ms per step. The widen needs 0.6 GB of extra GPU memory for a moment. In a real render at 512x288 (87 latents) the widen and cut back took 0.8 ms on average (2.2 ms at most) of a 2.9 s cropped call, and the model call grows much faster with resolution than the widen does. Slicing conds per window would save milliseconds, so it isn't worth the risk.
 
 ---
 
@@ -220,11 +222,19 @@ Each phase ends with a version bump and README/CHANGELOG notes. Each item is its
 Order: **B3, B1, B2, B4**, then B7, B5, B6, B8, B9, B10, B11, B12, B13.
 - **Check:** unit tests for B1, B6, B7, B8 and B11; a manual UI pass for B2, B3, B4 and B12 (cancel mid-re-roll, reject a prompt, proxy over HTTPS).
 - **Status:** done in 1.1.25 (see `CHANGELOG.md`), with K1. Unit tests cover every fix; JS tests (`tests/js`) cover the Chain and Window Director buttons against a fake frontend. A UI pass in the real ComfyUI_frontend 1.60.3 (ComfyUI on the CPU, headless Chromium) covered B1 and B9 over HTTP, B2 (a fully rejected prompt), B4 (confirm, No, Yes) and a 2-clip chain with real prompt ids. B3 (needs a model to render) and a live B12 (needs a long run) are covered by `run_directed` and JS tests only.
-- **Open question found on the way:** Geiru Anchoring's defaults (`tail_frames` 39, `drop_last` 17 / `drop_first` 0) differ from its README advice (`tail_frames` 56, `drop_first` 17), and the bundled workflows are split (2 use 39/17/0, 2 use 39/0/17). Decide which is right before changing either.
+- **Found on the way, settled in 1.2.0:** Geiru Anchoring's defaults (`tail_frames` 39, `drop_last` 17 / `drop_first` 0) differed from its README advice (`tail_frames` 56, `drop_first` 17). The four bundled Anchoring workflows all use 39 and pair Context and Anchoring as mirror images (Context 39/17/0 with Anchoring 39/0/17, or the old Context 39/0/17 with Anchoring 39/17/0). The defaults are now 39 / `drop_last` 0 / `drop_first` 17, the mirror of the B6 Context default; the README's 56 would show 17 frames twice at each join with Context Trim's 39/17. (Correction to B6: two of those workflows use Context 39/0/17, not 39/17/0.)
 
 ### Phase 2: Performance → 1.2.0
 Order: P1, P2 (a, b, then c), P3, P4, P5, P6, then measure P7.
 - **Check:** before/after numbers (bytes written, time per press), plus `compare_latents.py` showing identical output on a GPU (seeded runs of the bundled Hybrid and Director workflows).
+- **Status:** done in 1.2.0 (see `CHANGELOG.md`): P1, P2 (a, b, c), P3, P4 and P6. P5 was dropped (its premise was wrong) and P7 was measured and left as is (both noted above). Fake-sampler benchmarks at 2-minute 720p:
+  - P1: crash protection over 16 windows wrote 9.41 GB in 9.1 s; it now writes 0.60 GB in 0.4 s.
+  - P2: a 16-window take with `keep_late_steps` read 13.35 GB back over its presses; it now reads nothing. After a restart, Rewind to window 16 reads 0.54 GB instead of 1.63 GB.
+
+  GPU A/B on an RTX 5060 Ti (16 GB) with the H3 Ref2VA int8 model, 512x288, 8 steps, er_sde, without the bundled workflows' LoRAs, comparing 1.1.25 with 1.2.0:
+  - The 1.1.25 render was first repeated in a second ComfyUI process and came out bit-identical, so any difference would point at the change.
+  - All 20 latents were bit-identical: Hybrid Windows (3 windows, keystone swap, back capstone), a run killed (SIGKILL) after window 1 and picked up after a restart, 14 Window Director presses (including Blend all from a later step, Replace and a Rewind with a new seed), and a 3-shot Context / Context Noise / Keystone / Late Lock / Keystone Attention chain.
+  - The Director take's window files shrank from 29.7 MB to 10.0 MB, with late steps in their own 14.8 MB of files.
 
 ### Phase 3: Refactors that keep the output identical → 1.2.x
 Order: R1, then R2 as a separate step, then R3, R4, R6, R7.

@@ -156,3 +156,23 @@ def test_wrong_file_contents(out_dirs):
     save_file({"latent_tensor": torch.zeros(1)}, str(out / "chain" / "clip_00001.safetensors"))
     with pytest.raises(ValueError, match="no video/audio streams"):
         load_latent("chain", 1)
+
+
+def test_loaded_latent_does_not_hold_the_file(out_dirs):
+    """P5 (kept): safetensors' load_file maps the file (0.8 does), so its tensors are the file. Load Latent's clone is
+    the one real copy: without it, a re-roll couldn't overwrite the clip on Windows while it's loaded, and a write to
+    the file would change the loaded latent."""
+    save()
+    lat = load_latent()[0]
+    v, a = split(lat)
+    before = v.clone()
+    out, _ = out_dirs
+    path = os.path.join(str(out), "chain", "clip_00001.safetensors")
+    with open(path, "r+b") as f:                                     # overwrite the stored tensors in place
+        n = int.from_bytes(f.read(8), "little")
+        size = os.path.getsize(path) - 8 - n
+        f.seek(8 + n)
+        f.write(b"\xff" * size)
+    assert torch.equal(v, before)
+    os.remove(path)                                                  # and the file can go while it's loaded
+    assert torch.equal(v, before)

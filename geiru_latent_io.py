@@ -253,6 +253,8 @@ class GeiruLoadLatent:
         if "video" not in data or "audio" not in data:
             raise ValueError("Geiru Load Latent: %s has no video/audio streams. Was "
                              "it saved by the stock Save Latent node instead?" % path)
+        # safetensors maps the file: these clones are the one real copy, and they let the file be overwritten
+        # (a re-roll) or deleted while the latent is in use, Windows included
         video = data.pop("video").contiguous().clone()
         audio = data.pop("audio").contiguous().clone()
         print("[Geiru Load Latent] loaded %s" % path)
