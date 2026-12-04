@@ -132,6 +132,46 @@ def test_run_id():
         assert changed != rid
 
 
+def test_run_id_includes_the_inputs():
+    """B11: a different held clip, noise mask, keystone image or keystone attention setting is a different run."""
+    shapes = [torch.Size([1, 24, 72, 4, 6])]
+    sig = torch.linspace(1, 0, 9)
+    lat, mask = torch.randn(1, 24, 72, 4, 6, generator=torch.Generator().manual_seed(0)), torch.ones(1, 1, 72, 4, 6)
+    detail = torch.randn(1, 24, 1, 4, 6)
+    ka = {"keystone_attention": True, "balance": 20.0, "blocks": "0-5", "take_from": "context slice"}
+
+    def rid(**kw):
+        args = dict(latent=lat, mask=mask, h=_handler(detail_latent=detail, ka_settings=ka))
+        args.update(kw)
+        return hw._run_id({"seed": 5}, shapes, sig, [[0, 1, 2]], 3, args["h"], args["latent"], args["mask"])
+
+    base = rid()
+    json.dumps(base)
+    assert rid(latent=lat.clone(), mask=mask.clone()) == base
+    held = lat.clone()
+    held[:, :, :7] += 0.5                                              # another clip held at the start
+    m2 = mask.clone()
+    m2[:, :, :7] = 0
+    for changed in (rid(latent=held), rid(mask=m2), rid(mask=None),
+                    rid(h=_handler(detail_latent=detail + 1, ka_settings=ka)),
+                    rid(h=_handler(detail_latent=None, ka_settings=ka)),
+                    rid(h=_handler(detail_latent=detail, ka_settings={**ka, "balance": 5.0}))):
+        assert changed != base
+    assert hw._tensor_sig(None) is None
+
+
+def test_progress_for(out_dirs):
+    """B11: with crash_protection off, a crashed run's progress file is removed (nothing else would remove it)."""
+    rid = {"seed": 1}
+    path = hw._save_progress(rid, done=torch.ones(1), next_window=2)
+    assert hw._progress_for(types.SimpleNamespace(crash_protection=True), rid)["next_window"] == 2
+    assert hw._progress_for(types.SimpleNamespace(crash_protection=True), {"seed": 2}) is None
+    assert os.path.isfile(path)                                    # a different run: left for its own run to pick up
+    assert hw._progress_for(types.SimpleNamespace(crash_protection=False), rid) is None
+    assert not os.path.exists(path)
+    assert hw._progress_for(types.SimpleNamespace(crash_protection=False), rid) is None   # nothing there: fine
+
+
 def test_crash_progress_round_trip(out_dirs):
     out, _ = out_dirs
     rid = {"seed": 1}
@@ -264,15 +304,34 @@ def test_thumb_route(out_dirs):
     assert call(get, FakeRequest("GET", query={"run": "take1", "t": "1", "kind": "webp"}))[0] == 200
 
 
+SAME_ORIGIN = {"Host": "192.168.1.20:8188", "Origin": "http://192.168.1.20:8188"}
+
+
 def test_reset_route(out_dirs):
     d = wd._run_dir("take1")
     wd._write_meta(d, {"total": 2})
     post = route("POST", "/geiru_window_director/reset")
-    status, body = call(post, FakeRequest("POST", body={"run": "take1"}))
+    status, body = call(post, FakeRequest("POST", headers=SAME_ORIGIN, body={"run": "take1"}))
     assert status == 200 and body["total"] == 0 and "run cleared" in body["msg"]
     assert not os.path.exists(d)
-    status, body = call(post, FakeRequest("POST", body=ValueError("bad json")))
+    status, body = call(post, FakeRequest("POST", headers=SAME_ORIGIN, body=ValueError("bad json")))
     assert status == 200 and body["run"] == "take1"
+    status, body = call(post, FakeRequest("POST", headers=SAME_ORIGIN, body=["not", "a", "dict"]))
+    assert status == 200 and body["run"] == "take1"
+
+
+@pytest.mark.parametrize("headers", [
+    {"Host": "192.168.1.20:8188", "Origin": "http://evil.example"},
+    {"Host": "192.168.1.20:8188"},
+    {**SAME_ORIGIN, "Sec-Fetch-Site": "cross-site"},
+])
+def test_reset_route_refuses_other_sites(out_dirs, headers):
+    """B9: it deletes a folder, and ComfyUI's own origin check only covers a server on a loopback address."""
+    d = wd._run_dir("take1")
+    wd._write_meta(d, {"total": 2})
+    status, _ = call(route("POST", "/geiru_window_director/reset"), FakeRequest("POST", headers=headers,
+                                                                                body={"run": "take1"}))
+    assert status == 403 and os.path.isdir(d)
 
 
 def test_director_node_needs_hybrid_windows():
@@ -288,3 +347,77 @@ def test_director_node_needs_hybrid_windows():
         "bypass_blend": False, "keep_late_steps": False}
     assert "geiru_window_director" not in m.model_options
     assert math.isnan(wd.GeiruWindowDirector.IS_CHANGED())
+
+
+# ---------------------------------------------------------------- Window Director: a take, end to end
+
+class _Cancelled(Exception):
+    pass
+
+
+def _take(fail=False, marks=None):
+    """The pieces of a Hybrid Windows pass that run_directed uses: 9 video latents in 3 windows, switch_step at
+    the last step (no finishing pass). Each render fills its window with the next value from marks."""
+    shapes = [torch.Size([1, 24, 9, 2, 2])]
+    windows = [[0, 1, 2, 3, 4], [3, 4, 5, 6], [5, 6, 7, 8]]
+    marks = marks if marks is not None else iter(range(1, 100))
+
+    def run_win(a, b, wi, st, slot, key):
+        if fail:
+            raise _Cancelled("interrupted")
+        v = float(next(marks))
+        return [torch.full_like(st[0], v)], None
+
+    h = types.SimpleNamespace(finished_handoff=False, split_conds_to_windows=False, sound_first=False,
+                              detail_swap=False, back_capstone=False, capstone=None, keystone_step=0,
+                              capstone_step=0, context_noise=0.0, context_noise_fade="none")
+    zeros = [torch.zeros(shapes[0])]
+    api = dict(windows=windows, shapes=shapes, sigmas=torch.linspace(1, 0, 5), steps=4, k=4, h=h, detail=None,
+               dims=[2], per_window=[[w] for w in windows], clean_parts=zeros, base_parts=zeros,
+               pack=lambda parts: parts[0], unpack=lambda t: [t], run_win=run_win, one_window=None,
+               keep=lambda *a: None, counter={"pass": 0}, extra_args={"seed": 1},
+               ms=types.SimpleNamespace(noise_scaling=lambda s, n, lat: n * s + lat),
+               latent_image=torch.zeros(shapes[0]), noise=torch.zeros(shapes[0]), ix=hw._ix,
+               free_vram=lambda: None, model=None, dev="cpu", store="cpu", view_parts=None)
+    state = dict(st=[torch.zeros(shapes[0])], pins=[torch.zeros(shapes[0])], done=[set()])
+    return api, state
+
+
+def _direct(action, fail=False, window=1):
+    api, state = _take(fail)
+    return wd.run_directed({"run_name": "take1", "action": action, "window": window, "new_seed": True}, api, state)
+
+
+def _windows(d):
+    return sorted(f for f in os.listdir(d) if f.endswith(".pt"))
+
+
+def test_director_take_approve_rewind(out_dirs):
+    d = wd._run_dir("take1")
+    for _ in range(3):
+        _direct("approve")
+    assert _windows(d) == ["window_001.pt", "window_002.pt", "window_003.pt"]
+    assert {k: wd._read_meta(d)[k] for k in ("approved", "pending")} == {"approved": 2, "pending": 3}
+    old3 = torch.load(os.path.join(d, "window_003.pt"), weights_only=True)
+    assert old3["idx"] == [[7, 8]]
+
+    _direct("rewind", window=2)                       # window 2 made again, window 3 built on the old one: gone
+    assert _windows(d) == ["window_001.pt", "window_002.pt"]
+    meta = wd._read_meta(d)
+    assert (meta["approved"], meta["pending"], meta["rerolls"]) == (1, 2, {"2": 1})
+
+
+@pytest.mark.parametrize("action,window", [("reroll", None), ("rewind", 1), ("rewind", 2)])
+def test_director_cancelled_render_keeps_windows(out_dirs, action, window):
+    """B3: a Re-roll or Rewind that's cancelled (or runs out of memory) mustn't delete the windows it would replace."""
+    d = wd._run_dir("take1")
+    for _ in range(3):
+        _direct("approve")
+    before = {f: os.path.getmtime(os.path.join(d, f)) for f in _windows(d)}
+    meta = wd._read_meta(d)
+    with pytest.raises(_Cancelled):
+        _direct(action, fail=True, window=window)
+    assert {f: os.path.getmtime(os.path.join(d, f)) for f in _windows(d)} == before
+    assert wd._read_meta(d) == meta
+    _direct("approve")                                # and the take carries on
+    assert wd._read_meta(d)["approved"] == 3

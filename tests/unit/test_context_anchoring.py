@@ -58,8 +58,17 @@ def test_context_39_drop_last_17(shots):
     assert out["geiru_held"] is True and out["geiru_protection"] is True
 
 
+def test_context_defaults_are_the_recommended_setup(shots):
+    """B6: 39 / drop_last 17 / drop_first 0, the setup the README, Context Trim and the bundled workflows use."""
+    req = nodes.H3ClownContextExperimental.INPUT_TYPES()["required"]
+    assert (req["head_frames"][1]["default"], req["drop_last"][1]["default"], req["drop_first"][1]["default"]) == (39, 17, 0)
+    lat, prev = shots
+    out = nodes.H3ClownContextExperimental().anchor(lat, 39, shot_number=2, previous_shot=prev)[0]
+    assert held_latents(split(out, "noise_mask")[0]) == list(range(0, 7))
+
+
 def test_context_39_drop_first_17(shots):
-    """The node's current default (drop_first 17): latents 5..11 <- previous 65..71."""
+    """The old default (drop_last 0 / drop_first 17): latents 5..11 <- previous 65..71."""
     lat, prev = shots
     out = ctx(lat, prev, drop_last=0, drop_first=17)
     v, _ = split(out)
@@ -143,6 +152,22 @@ def test_context_keeps_existing_mask(shots):
     lat = dict(lat, noise_mask=NestedTensor((torch.full_like(v, 0.5), torch.ones_like(a))))
     vm = split(ctx(lat, prev), "noise_mask")[0]
     assert vm[:, :, :7].eq(0).all() and vm[:, :, 7:].eq(0.5).all()
+
+
+def test_overlap_messages(capsys):
+    """B13: an overlap shortened to fit a short clip used to be reported as "doesn't start on a block boundary"."""
+    lat = av_latent(T, A)
+    ctx(lat, av_latent(7, 37, video_offset=PREV, audio_offset=PREV))      # previous clip of 22 frames
+    out = capsys.readouterr().out
+    assert "overlap 39 is longer than the clips allow (this shot 243 frames, previous shot 22) - using 22" in out
+    assert "block boundary" not in out
+    ctx(lat, av_latent(T, A, video_offset=PREV, audio_offset=PREV), head_frames=40)
+    assert "overlap 40 doesn't start on a block boundary - using 39" in capsys.readouterr().out
+    ctx(lat, av_latent(T, A, video_offset=PREV, audio_offset=PREV))
+    assert "overlap" not in capsys.readouterr().out
+    anc(av_latent(7, 37), av_latent(T, A, video_offset=PREV, audio_offset=PREV))      # this shot of 22 frames
+    assert "overlap 39 is longer than the clips allow (this shot 22 frames, source 243) - using 22" in \
+        capsys.readouterr().out
 
 
 def test_context_shorter_previous_clip():

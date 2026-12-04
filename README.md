@@ -4,6 +4,8 @@ ComfyUI nodes for long MiniMax H3 videos without the quality slowly falling apar
 
 > Formerly the **Clown Context Suite** (renamed to avoid mix-ups with ClownsharkBatwing's [RES4LYF](https://github.com/ClownsharkBatwing/RES4LYF) nodes). Old workflows still load.
 
+What changed in each version: [CHANGELOG.md](CHANGELOG.md).
+
 ## Credits
 
 This suite builds on other people's work. All credit to them:
@@ -184,7 +186,7 @@ Like Geiru Context, but holds a source's frames at the end of the shot. **Recomm
 
 | Setting | Meaning |
 |---|---|
-| `use_classic_counter` on | The `shot_number` box is the shot (`increment`, `decrement`, `fixed`, or `follow motion context`). |
+| `use_classic_counter` on | The `shot_number` box is the shot. `follow motion context` (the default) copies the Save Latent's `clip_index` each run, so it follows Geiru Chain. The others are `fixed`, `increment` and `decrement`. `increment after accept` only works with the separate Geiru Prophecy Sampler; without it, it's the same as `fixed`. |
 | `use_classic_counter` off | The shot is the highest saved latent in `latent_prefix` + 1. |
 
 ## Geiru Chain
@@ -195,9 +197,9 @@ A renamed copy of nikodemon's Chain node. It steps Geiru Load Latent and Geiru S
 |---|---|
 | **Approve** | Moves Load and Save up one and runs the next shot. |
 | **Run/Re-roll** | Runs the current shot again. |
-| **Chain** | Approve on a loop (`segments` 0 = until Stop). |
+| **Chain** | Approve on a loop (`segments` 0 = until Stop). While a shot is running this button reads **Stop**, which always frees the buttons. |
 | **Reset** | Sets Load 0 / Save 1. |
-| **Clear latents** | Deletes the saved shots in the Load folder. |
+| **Clear latents** | Asks first, then deletes the Save node's numbered shots (`clip_00001.safetensors` and so on). Other prefixes in the same folder are left alone. |
 
 ## Geiru Save Latent and Geiru Load Latent
 
@@ -213,7 +215,7 @@ Copies of the Save Latent and Load Latent nodes from **NikoDemon80**'s [ComfyUI-
 
 ## Geiru Context Trim
 
-Goes between the decode and the video save. With `overlap_frames` 39 and `drop_last` 17 (the same as Geiru Context), it cuts the held 22 frames off the front of every clip but the first, and 17 off the end of every clip but the last, so the saved clips join back to back. Sound is cut to match. Connect the Shot Counter's `shot_number` and set `first_shot` / `last_shot` so the first and last clips keep their ends. The sound trimming follows the Trim node in nikodemon's Motion Context.
+Goes between the decode and the video save. With `overlap_frames` 39 and `drop_last` 17 (the same as Geiru Context), it cuts the held 22 frames off the front of every clip but the first, and 17 off the end of every clip but the last, so the saved clips join back to back. Sound is cut to match. Connect the Shot Counter's `shot_number` and set `first_shot` / `last_shot` so the first and last clips keep their ends. When the chain runs until Stop, leave `last_shot` at 0 (the default): every clip's end is cut, and `tail_images` / `tail_audio` hold the cut 17 frames. Save the latest one and add it after the final clip once the chain stops. The sound trimming follows the Trim node in nikodemon's Motion Context.
 
 ## Example workflows
 

@@ -5,12 +5,14 @@
 // H3 Motion Context Load / Save Latent nodes (both packs use those names), and Geiru Save / Load Latent.
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
+import { isRun, queueRun } from "./geiru_queue.js";
 
 // Geiru Save / Load Latent, or the Motion Context ones: either works
 const LOADS = ["MiniMaxH3MotionContextLoadLatent", "GeiruLoadLatent"];
 const SAVES = ["MiniMaxH3MotionContextSaveLatent", "GeiruSaveLatent"];
 const CHAIN = "H3ClownChain";
 const MAX = 9999;
+const CHAIN_TIP = "Approve on a loop. segments > 0 stops after that many clips; 0 runs until Stop.";
 
 const CSS = `
 .clownchain-chain{display:flex;flex-direction:column;gap:6px;color:#ddd;font:12px/1.3 sans-serif;width:100%;box-sizing:border-box;padding:2px 0 4px;}
@@ -101,34 +103,45 @@ function loadPath(pair) {
   return (p == null || p === "") ? "h3_context" : p;
 }
 
-async function firstClipExists(pair) {
+// POST to one of this pack's routes. Throws when the server couldn't be asked or turned the request down (say a
+// reverse proxy changed the Host header), so a failed check is never mistaken for an answer.
+async function post(path, body) {
+  let r;
   try {
-    const r = await api.fetchApi("/clown_chain/slot_exists", {
+    r = await api.fetchApi(path, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ latent_path: loadPath(pair), clip_index: 1 }),
+      body: JSON.stringify(body),
     });
-    if (!r.ok) return false;
-    const j = await r.json();
-    return !!j.exists;
   } catch (e) {
-    return false;
+    throw new Error(e?.message || String(e));
   }
+  let j = null;
+  try { j = await r.json(); } catch (e) { /* not JSON */ }
+  if (!r.ok) throw new Error(j?.error || `HTTP ${r.status} ${r.statusText || ""}`.trim());
+  return j || {};
 }
 
-async function clearLatents(pair) {
-  try {
-    const r = await api.fetchApi("/clown_chain/clear_latents", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ latent_path: loadPath(pair) }),
-    });
-    if (!r.ok) return 0;
-    const j = await r.json();
-    return j.removed | 0;
-  } catch (e) {
-    return 0;
-  }
+async function firstClipExists(pair) {
+  return !!(await post("/clown_chain/slot_exists", { latent_path: loadPath(pair), clip_index: 1 })).exists;
+}
+
+// the Save node's filename_prefix: Clear latents only deletes that prefix's numbered slots
+function savePrefix(pair) {
+  const p = widgetValue(pair.save, "filename_prefix");
+  return typeof p === "string" && p.trim() ? p.trim() : null;
+}
+
+async function clearLatents(pair, dryRun = false) {
+  return post("/clown_chain/clear_latents",
+              { latent_path: loadPath(pair), prefix: savePrefix(pair), dry_run: dryRun });
+}
+
+// a message under the indices until the next button press
+function say(ctrl, msg) {
+  if (!ctrl?._clownChain) return;
+  ctrl._clownChain.note = msg || "";
+  paint(ctrl);
 }
 
 function writeClip(node, value) {
@@ -182,17 +195,26 @@ function paint(ctrl) {
   const a = readClip(pair.load);
   const b = readClip(pair.save);
   const left = ctrl._clownChain.remaining | 0;
+  let text;
   if (ctrl._clownChain.chaining) {
-    meta.textContent = left
+    text = left
       ? `Chaining  Load ${a} / Save ${b}  ·  ${left} left`
       : `Chaining  Load ${a} / Save ${b}`;
   } else {
-    meta.textContent = `Load ${a} / Save ${b}`;
+    text = `Load ${a} / Save ${b}`;
   }
+  const note = ctrl._clownChain.note;
+  meta.textContent = note ? `${text}  ·  ${note}` : text;
+  // while a run is out, every button but Stop waits for it. Stop always gives them back.
+  const busy = !!(ctrl._clownChain.chaining || ctrl._clownChain.awaiting);
+  for (const b of ctrl._clownChain.buttons || []) b.disabled = busy;
   const chainBtn = ctrl._clownChain.chainBtn;
   if (chainBtn) {
-    chainBtn.textContent = ctrl._clownChain.chaining ? "Stop" : "Chain";
-    chainBtn.classList.toggle("on", !!ctrl._clownChain.chaining);
+    chainBtn.textContent = busy ? "Stop" : "Chain";
+    chainBtn.title = busy
+      ? "Stop chaining and free the buttons. A run already queued still finishes (ComfyUI's Cancel stops it)."
+      : CHAIN_TIP;
+    chainBtn.classList.toggle("on", busy);
   }
 }
 
@@ -231,32 +253,55 @@ function resetFirst(ctrl) {
   return true;
 }
 
+// true when the chain's first run was queued
 async function startChain(ctrl) {
   const pair = findPair(ctrl);
   if (!pair) return false;
   const load = readClip(pair.load);
   const save = readClip(pair.save);
   const atFirst = load === 0 && save <= 1;
-  if (atFirst && !(await firstClipExists(pair))) {
-    await queueOnce(ctrl);
-    return true;
+  if (atFirst) {
+    let exists;
+    try {
+      exists = await firstClipExists(pair);
+    } catch (e) {
+      // couldn't ask: don't guess "not saved", or clip 1 would be made again over the saved one
+      say(ctrl, `Couldn't check for a saved clip 1: ${e.message}`);
+      return false;
+    }
+    if (!exists) return queueOnce(ctrl);
   }
   if (!advance(ctrl)) return false;
-  await queueOnce(ctrl);
+  return queueOnce(ctrl);
+}
+
+// queue one run. False (and the buttons given back) when ComfyUI turned it down.
+async function queueOnce(ctrl) {
+  const pair = findPair(ctrl);
+  if (!pair) return false;
+  const c = ctrl._clownChain;
+  const run = (c.run = (c.run | 0) + 1);
+  c.awaiting = true;
+  c.promptId = undefined;                        // not known yet: its finishing is checked once it is
+  live = ctrl;
+  paint(ctrl);
+  const { queued, promptId, ended } = await queueRun();
+  if (c.run !== run || !c.awaiting) return queued;   // stopped meanwhile
+  if (!queued) {
+    stopChain(ctrl);
+    say(ctrl, "ComfyUI didn't run it - check its error message.");
+    return false;
+  }
+  c.promptId = promptId;
+  if (ended !== undefined) onPromptDone(ended, { detail: { prompt_id: promptId } });   // a quick (cached) run
   return true;
 }
 
-async function queueOnce(ctrl) {
-  const pair = findPair(ctrl);
-  if (!pair) return;
-  ctrl._clownChain.awaiting = true;
-  live = ctrl;
-  await app.queuePrompt(0, 1);
-}
-
-function onPromptDone(ok) {
+// a run finished (ok) or failed / was cancelled. Only this node's own run counts.
+function onPromptDone(ok, e) {
   const ctrl = live;
-  if (!ctrl?._clownChain?.awaiting) return;
+  const c = ctrl?._clownChain;
+  if (!c?.awaiting || c.promptId === undefined || !isRun(e, c.promptId)) return;
   ctrl._clownChain.awaiting = false;
   if (!ok) {
     stopChain(ctrl);
@@ -284,9 +329,9 @@ function onPromptDone(ok) {
   queueOnce(ctrl);
 }
 
-api.addEventListener("execution_success", () => onPromptDone(true));
-api.addEventListener("execution_error", () => onPromptDone(false));
-api.addEventListener("execution_interrupted", () => onPromptDone(false));
+api.addEventListener("execution_success", (e) => onPromptDone(true, e));
+api.addEventListener("execution_error", (e) => onPromptDone(false, e));
+api.addEventListener("execution_interrupted", (e) => onPromptDone(false, e));
 
 app.registerExtension({
   name: "clown.context.suite.chain",
@@ -313,13 +358,13 @@ app.registerExtension({
       reroll.title = "Queue at the current Load/Save indices. Use this instead of ComfyUI's Run button.";
       const chainBtn = document.createElement("button");
       chainBtn.textContent = "Chain";
-      chainBtn.title = "Approve on a loop. segments > 0 stops after that many clips; 0 runs until Stop.";
+      chainBtn.title = CHAIN_TIP;
       const resetBtn = document.createElement("button");
       resetBtn.textContent = "Reset";
       resetBtn.title = "Set Load 0 / Save 1. Does not queue or delete files.";
       const clearBtn = document.createElement("button");
       clearBtn.textContent = "Clear latents";
-      clearBtn.title = "Delete numbered chain slots (clip_00001.safetensors and so on). Custom filenames are left alone. Does not change indices or queue.";
+      clearBtn.title = "Delete the Save node's numbered chain slots (clip_00001.safetensors and so on), after asking. Other prefixes and custom filenames are left alone. Does not change indices or queue.";
       row.append(approve, reroll);
       row2.append(chainBtn, resetBtn);
       row3.append(clearBtn);
@@ -328,9 +373,13 @@ app.registerExtension({
       root.append(row, row2, row3, meta);
       swallow(root);
       this.addDOMWidget("clown_chain", "CLOWN_CHAIN", root, { serialize: false });
-      this._clownChain = { chaining: false, awaiting: false, remaining: 0, meta, chainBtn };
+      this._clownChain = {
+        chaining: false, awaiting: false, remaining: 0, note: "", meta, chainBtn,
+        buttons: [approve, reroll, resetBtn, clearBtn],
+      };
       approve.onclick = async (e) => {
         e.stopPropagation();
+        this._clownChain.note = "";
         if (this._clownChain.awaiting) return;
         stopChain(this);
         if (!advance(this)) return;
@@ -338,17 +387,20 @@ app.registerExtension({
       };
       reroll.onclick = async (e) => {
         e.stopPropagation();
+        this._clownChain.note = "";
         if (this._clownChain.awaiting) return;
         stopChain(this);
         await queueOnce(this);
       };
       chainBtn.onclick = async (e) => {
         e.stopPropagation();
-        if (this._clownChain.chaining) {
+        this._clownChain.note = "";
+        if (this._clownChain.chaining || this._clownChain.awaiting) {
+          const waiting = this._clownChain.awaiting;
           stopChain(this);
+          if (waiting) say(this, "Stopped. The run already queued still finishes.");
           return;
         }
-        if (this._clownChain.awaiting) return;
         if (!findPair(this)) {
           paint(this);
           return;
@@ -360,24 +412,40 @@ app.registerExtension({
       };
       resetBtn.onclick = (e) => {
         e.stopPropagation();
+        this._clownChain.note = "";
         if (this._clownChain.awaiting) return;
         stopChain(this);
         resetFirst(this);
       };
       clearBtn.onclick = async (e) => {
         e.stopPropagation();
+        this._clownChain.note = "";
         if (this._clownChain.awaiting || this._clownChain.chaining) return;
         const pair = findPair(this);
         if (!pair) {
           paint(this);
           return;
         }
-        const n = await clearLatents(pair);
-        paint(this);
-        if (this._clownChain?.meta) {
-          this._clownChain.meta.textContent = n
-            ? `Removed ${n} numbered slot${n === 1 ? "" : "s"}. Custom names kept.`
-            : "No numbered chain slots to remove.";
+        try {
+          const found = await clearLatents(pair, true);
+          const count = found.count | 0;
+          if (!count) {
+            say(this, "No numbered chain slots to remove.");
+            return;
+          }
+          const prefix = savePrefix(pair);
+          const where = `output/${found.folder ? found.folder + "/" : ""}`;
+          const what = prefix ? `"${prefix.split(/[\\/]/).pop()}"` : "every";
+          const list = (found.names || []).join("\n  ") + (count > (found.names || []).length ? "\n  ..." : "");
+          if (!confirm(`Delete ${count} numbered ${what} clip${count === 1 ? "" : "s"} from ${where}?\n  ${list}\n\n` +
+                       "This can't be undone.")) {
+            say(this, "Nothing deleted.");
+            return;
+          }
+          const n = (await clearLatents(pair)).removed | 0;
+          say(this, `Removed ${n} numbered slot${n === 1 ? "" : "s"}. Custom names kept.`);
+        } catch (err) {
+          say(this, `Couldn't clear latents: ${err.message}`);
         }
       };
       paint(this);

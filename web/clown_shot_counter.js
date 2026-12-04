@@ -1,23 +1,12 @@
-// Clown Shot Counter helpers. (The Geiru Prophecy Sampler part moved to roycho87/Geiru-Prophecy-Experimental-.)
+// Clown Shot Counter helpers. (The Geiru Prophecy Sampler part moved to roycho87/Geiru-Prophecy-Experimental-,
+// which drives "increment after accept"; without it that mode does nothing, like fixed.)
+//  follow motion context  -> copies the Save Latent's clip_index when a run is queued (read only). The default.
 //  increment              -> the counter goes up by 1 each time you hit run (like a seed set to increment)
-//  increment after accept -> the counter goes up by 1 after the Prophecy Sampler finishes an accepted run
 //  decrement              -> the counter goes down by 1 each time you hit run (repair walks back)
 //  fixed                  -> never changes
-//  follow motion context  -> copies Motion Context Save Latent's clip_index when a run is queued (read only)
 //  use_classic_counter off -> the shot is worked out in Python (saved latents + 1); the box just shows it
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
-
-function counterFor(node) {
-    const inp = node.inputs?.find((i) => i.name === "shot_number");
-    if (inp?.link != null) {
-        const link = node.graph.links[inp.link] ?? node.graph.links.get?.(inp.link);
-        const src = link ? node.graph.getNodeById(link.origin_id) : null;
-        if (src?.type === "H3ClownShotCounter") return src;
-    }
-    const all = (app.graph._nodes || app.graph.nodes || []).filter((x) => x.type === "H3ClownShotCounter");
-    return all.length === 1 ? all[0] : null;
-}
 
 function isClassic(counter) {
     const c = counter?.widgets?.find((x) => x.name === "use_classic_counter");
@@ -47,8 +36,6 @@ api.addEventListener("executing", (e) => {
 });
 
 const MC_SAVES = ["MiniMaxH3MotionContextSaveLatent", "GeiruSaveLatent"];
-const MC_CHAIN = "MiniMaxH3MotionContextChain";
-const CLOWN_CHAIN = "H3ClownChain";
 
 function allNodes() {
     return app.graph?._nodes || app.graph?.nodes || [];
@@ -81,14 +68,6 @@ function followedShot(counter) {
     const w = saveNodeFor(counter)?.widgets?.find((x) => x.name === "clip_index");
     if (!w) return null;
     return Math.max(1, Number(w.value) | 0);
-}
-
-function stopChains() {
-    for (const c of allNodes()) {
-        const t = c.comfyClass || c.type;
-        const st = t === MC_CHAIN ? c._h3mc : t === CLOWN_CHAIN ? c._clownChain : null;
-        if (st?.chaining) { st.chaining = false; st.remaining = 0; }
-    }
 }
 
 function bump(counter, by = 1) {

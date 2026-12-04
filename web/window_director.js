@@ -2,9 +2,11 @@
 // (whose buttons come from NikoDemon80's ComfyUI-H3-Motion-Context Chain node, GPL-3.0).
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
+import { isRun, queueRun } from "./geiru_queue.js";
 
 const NODE = "GeiruWindowDirector";
 const EVENT = "geiru_window_director.status";
+const DIRECT_TIP = "Approve on a loop until every window is made, or until Stop.";
 
 const CSS = `
 .gwd{display:flex;flex-direction:column;gap:6px;color:#ddd;font:12px/1.3 sans-serif;width:100%;box-sizing:border-box;padding:2px 0 4px;}
@@ -157,9 +159,13 @@ function paint(node) {
   g.blend.title = bypass ? "Once every window is made: join them as approved, no blend steps."
                          : "Once every window is made: the blended last steps over the whole video.";
   g.reset.disabled = busy;
-  g.direct.textContent = g.directing ? "Stop" : "Direct";
-  g.direct.classList.toggle("on", !!g.directing);
-  g.direct.disabled = !g.directing && (busy || (total && made >= total));
+  // Stop always gives the buttons back, even when a run never reports back (say it was deleted from the queue)
+  const stop = !!(g.directing || busy);
+  g.direct.textContent = stop ? "Stop" : "Direct";
+  g.direct.title = stop ? "Stop directing and free the buttons. A run already queued still finishes (ComfyUI's Cancel stops it)."
+                        : DIRECT_TIP;
+  g.direct.classList.toggle("on", stop);
+  g.direct.disabled = !stop && !!(total && made >= total);
   fit(node);
 }
 
@@ -221,30 +227,34 @@ async function press(node, action) {
     g.rendering = 0;
   }
   g.awaiting = true;
-  g.started = false;
+  g.promptId = undefined;               // not known yet: its finishing is checked once it is
+  const run = (g.run = (g.run | 0) + 1);
   live = node;
   paint(node);
-  let queued = true;
+  let res;
   try {
-    const res = await app.queuePrompt(0, 1);
-    if (res === false) queued = false;
-  } catch (err) {
-    queued = false;
+    res = await queueRun();
   } finally {
     if (a) a.value = "reroll";          // a plain Run afterwards only re-rolls the current window
   }
-  if (queued) {
-    // ComfyUI can turn a run down before it starts (a missing input, a bad value): then no "finished" or "failed"
-    // message ever comes, so check that it actually started or is waiting in the queue
-    await new Promise((r) => setTimeout(r, 1500));
-    if (g.awaiting && !g.started) {
-      try {
-        const q = await (await api.fetchApi("/queue")).json();
-        if (!(q.queue_running?.length || q.queue_pending?.length)) queued = false;
-      } catch (err) { /* can't tell: keep waiting */ }
-    }
-  }
-  if (!queued && g.awaiting) rejected(node);
+  if (!g.awaiting || g.run !== run) return;          // stopped meanwhile
+  if (!res.queued) { rejected(node); return; }
+  g.promptId = res.promptId;
+  if (res.ended !== undefined) done(res.ended, { detail: { prompt_id: res.promptId } });   // a quick (cached) run
+}
+
+// Stop: give the buttons back. A run already queued still finishes; its result just isn't waited for.
+function stop(node) {
+  const g = node._gwd;
+  const waiting = g.awaiting;
+  g.awaiting = false;
+  g.directing = false;
+  g.rendering = 0;
+  if (live === node) live = null;
+  refresh(node).then(() => {
+    if (waiting && g.status) g.status.msg = "stopped - the run already queued still finishes";
+    paint(node);
+  });
 }
 
 // the run was turned down before it started: give the buttons back and say so
@@ -260,9 +270,10 @@ function rejected(node) {
   });
 }
 
-function done(ok) {
+// a run finished (ok) or failed / was cancelled. Only this node's own run counts.
+function done(ok, e) {
   const node = live;
-  if (!node?._gwd?.awaiting) return;
+  if (!node?._gwd?.awaiting || node._gwd.promptId === undefined || !isRun(e, node._gwd.promptId)) return;
   const g = node._gwd;
   g.awaiting = false;
   g.rendering = 0;
@@ -286,10 +297,9 @@ api.addEventListener(EVENT, (e) => {
     }
   }
 });
-api.addEventListener("execution_start", () => { if (live?._gwd) live._gwd.started = true; });
-api.addEventListener("execution_success", () => done(true));
-api.addEventListener("execution_error", () => done(false));
-api.addEventListener("execution_interrupted", () => done(false));
+api.addEventListener("execution_success", (e) => done(true, e));
+api.addEventListener("execution_error", (e) => done(false, e));
+api.addEventListener("execution_interrupted", (e) => done(false, e));
 
 app.registerExtension({
   name: "geiru.context.suite.window_director",
@@ -311,7 +321,7 @@ app.registerExtension({
       const reroll = mk("Run/Re-roll", "Make the current window again. Use this instead of ComfyUI's Run button.");
       const rewind = mk("Rewind to selected", "Click a window in the strip, then press this to go back to it and make it again. The windows after it are dropped.");
       const replace = mk("Replace selected", "Once every window is made: click a window in the strip (2 or later), then press this to make only that window again, between its neighbours. The windows after it are kept, and so are the frames it hands to the next window.");
-      const direct = mk("Direct", "Approve on a loop until every window is made, or until Stop.");
+      const direct = mk("Direct", DIRECT_TIP);
       const blend = mk("Blend all", "Once every window is made: the blended last steps over the whole video.");
       const reset = mk("Reset", "Clear this run's saved windows. Doesn't queue anything.");
       const rows = [[approve, reroll], [rewind, replace], [direct, blend], [reset]].map((bs) => {
@@ -339,6 +349,7 @@ app.registerExtension({
       blend.onclick = (e) => { e.stopPropagation(); this._gwd.directing = false; press(this, "blend"); };
       direct.onclick = (e) => {
         e.stopPropagation();
+        if (this._gwd.awaiting) { stop(this); return; }
         if (this._gwd.directing) { this._gwd.directing = false; paint(this); return; }
         this._gwd.directing = true;
         press(this, "approve");

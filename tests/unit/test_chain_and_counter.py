@@ -57,6 +57,34 @@ def test_clear_clip_slots(out_dirs):
     assert chain._clear_clip_slots("../x") == 0
 
 
+def test_clear_clip_slots_only_the_save_prefix(out_dirs):
+    """B4: with the Save node's prefix, Clear latents leaves other prefixes in the same folder alone."""
+    out, _ = out_dirs
+    d = out / "chain"
+    mine = ["clip_00001.safetensors", "clip_00002_.safetensors", "clip_clip003.safetensors",
+            "clip_00004.safetensors.tmp"]
+    others = ["take2_00001.safetensors", "clipper_00001.safetensors", "xclip_00001.safetensors", "clip_1.safetensors"]
+    for f in mine + others:
+        touch(str(d / f))
+    assert chain._chain_slots("chain", "chain/clip") == (os.path.realpath(d), sorted(mine))
+    assert chain._chain_slots("ignored", "chain/clip")[1] == sorted(mine)      # the prefix decides the folder
+    assert chain._clear_clip_slots("chain", "chain/clip") == 4
+    assert sorted(os.listdir(d)) == sorted(others)
+    touch(str(out / "clip_00001.safetensors"))
+    assert chain._chain_slots("chain", "clip") == (os.path.realpath(out), ["clip_00001.safetensors"])
+
+
+@pytest.mark.parametrize("prefix", ["../x/clip", "../output_secret/clip", "/abs/clip", "chain/..", ""])
+def test_prefix_slots_stay_in_output(out_dirs, prefix):
+    out, _ = out_dirs
+    touch(str(out.parent / "x" / "clip_00001.safetensors"))
+    touch(str(out.parent / "output_secret" / "clip_00001.safetensors"))
+    if prefix:
+        assert chain._prefix_slots(prefix) == (None, None)
+        assert chain._clear_clip_slots("chain", prefix) == 0
+    assert os.path.exists(out.parent / "x" / "clip_00001.safetensors")
+
+
 # ---------------------------------------------------------------- same-origin guard
 
 def guard(method="POST", **headers):
@@ -85,9 +113,24 @@ def test_guard_blocks(headers, msg):
     assert status == 403 and msg in text
 
 
-@pytest.mark.xfail(strict=True, reason="B1: Host without a port behind an HTTPS proxy is compared as port 80 vs 443")
-def test_guard_https_proxy_without_port():
-    assert guard(Host="comfy.example.com", Origin="https://comfy.example.com") is None
+@pytest.mark.parametrize("host, origin", [
+    ("comfy.example.com", "https://comfy.example.com"),           # B1: a reverse proxy forwards Host without a port
+    ("comfy.example.com", "https://comfy.example.com:8443"),
+    ("comfy.example.com:8188", "https://comfy.example.com"),
+    ("[::1]:8188", "http://[::1]:8188"),
+])
+def test_guard_port_only_compared_when_both_sides_have_one(host, origin):
+    assert guard(Host=host, Origin=origin) is None
+
+
+@pytest.mark.parametrize("headers, msg", [
+    (dict(Host="comfy.example.com", Origin="https://evil.example.com"), "does not match"),
+    (dict(Host="example.com:abc", Origin="http://example.com"), "Missing Host"),
+    (dict(Host="example.com", Origin="http://example.com:99999"), "Missing Origin"),
+])
+def test_guard_blocks_bad_ports_and_other_hosts(headers, msg):
+    status, text = guard(**headers)
+    assert status == 403 and msg in text
 
 
 def test_routes(out_dirs):
@@ -108,6 +151,24 @@ def test_routes(out_dirs):
     assert (status, body) == (200, {"removed": 1})
 
 
+def test_clear_latents_route_dry_run_and_prefix(out_dirs):
+    out, _ = out_dirs
+    ok = {"Host": "127.0.0.1:8188", "Origin": "http://127.0.0.1:8188"}
+    for f in ("clip_00001.safetensors", "clip_00002.safetensors", "take2_00001.safetensors"):
+        touch(str(out / "chain" / f))
+    post = route("POST", "/clown_chain/clear_latents")
+    status, body = call(post, FakeRequest("POST", headers=ok, body={"latent_path": "chain", "prefix": "chain/clip",
+                                                                     "dry_run": True}))
+    assert (status, body) == (200, {"count": 2, "folder": "chain",
+                                    "names": ["clip_00001.safetensors", "clip_00002.safetensors"]})
+    assert len(os.listdir(out / "chain")) == 3
+    status, body = call(post, FakeRequest("POST", headers=ok, body={"latent_path": "chain", "prefix": "chain/clip"}))
+    assert (status, body) == (200, {"removed": 2})
+    assert os.listdir(out / "chain") == ["take2_00001.safetensors"]
+    status, body = call(post, FakeRequest("POST", headers=ok, body={"prefix": "clip", "dry_run": True}))
+    assert body == {"count": 0, "folder": "", "names": []}
+
+
 def test_chain_node():
     assert chain.H3ClownChain().noop(3) == ()
     assert chain.H3ClownChain.OUTPUT_NODE is True
@@ -117,6 +178,16 @@ def test_chain_node():
 
 def counter(*args, **kw):
     return nodes.H3ClownShotCounter().count(*args, **kw)
+
+
+def test_counter_defaults():
+    """B5: the default follows the Save Latent (the bundled chains all do), with Save Latent's own prefix."""
+    req = nodes.H3ClownShotCounter.INPUT_TYPES()["required"]
+    modes, opts = req["shot_counter"]
+    assert opts["default"] == "follow motion context" == modes[0]
+    assert set(modes) == {"follow motion context", "fixed", "increment", "decrement", "increment after accept"}
+    assert req["latent_prefix"][1]["default"] == "h3_context/clip"
+    assert list(req) == ["shot_number", "shot_counter", "use_classic_counter", "latent_prefix"]   # saved by position
 
 
 def test_classic_counter():
@@ -157,8 +228,28 @@ def test_counter_outside_output(out_dirs):
     assert nodes.H3ClownShotCounter._saved_shot("../../somewhere/clip") == 0
 
 
-@pytest.mark.xfail(strict=True, reason="B8: startswith() without a separator lets ../output_secret through")
 def test_counter_sibling_folder_escape(out_dirs):
+    """B8: startswith() without a separator let ../output_secret through, also from GET /clown/saved_shot."""
     out, _ = out_dirs
     touch(str(out.parent / "output_secret" / "x" / "clip_00007.safetensors"))
     assert nodes.H3ClownShotCounter._saved_shot("../output_secret/x/clip") == 0
+    touch(str(out.parent / "output_secret" / "clip_00003_.safetensors"))
+    assert not nodes.H3ClownShotCounter._auto_mode_only("../output_secret/clip")
+    status, body = call(route("GET", "/clown/saved_shot"), FakeRequest("GET", query={"prefix": "../output_secret/x/clip"}))
+    assert (status, body) == (200, {"last": 0, "next": 1})
+
+
+@pytest.mark.parametrize("prefix", ["", ".", "  ", "run/.."])
+def test_counter_prefix_naming_the_output_folder_itself(out_dirs, prefix):
+    """A prefix that names the output folder itself would look for files in the folder above it."""
+    out, _ = out_dirs
+    touch(str(out.parent / "output_00004.safetensors"))
+    assert nodes.H3ClownShotCounter._saved_shot(prefix) == 0
+
+
+def test_counter_prefix_parts(out_dirs):
+    out, _ = out_dirs
+    root = os.path.realpath(out)
+    assert nodes.H3ClownShotCounter._prefix_parts("run/clip") == (os.path.join(root, "run"), "clip")
+    assert nodes.H3ClownShotCounter._prefix_parts("clip") == (root, "clip")
+    assert nodes.H3ClownShotCounter._prefix_parts("../x/clip") is None

@@ -555,9 +555,11 @@ def run_directed(d, api, state):
         _send(_status(meta, name, msg))
         return made_so_far()
 
-    _drop_from(folder, target)
     load_upto(target - 1)
+    # render first: it swaps the new window in with os.replace, so a cancelled re-roll or rewind (or one that runs
+    # out of memory) leaves the take as it was. The later windows were built on the old one: only now drop them.
     render(target - 1, reroll)
+    _drop_from(folder, target + 1)
     meta.update(approved=target - 1, pending=target, blended=False)
     _write_meta(folder, meta)
     msg = f"window {target} of {n} ready to look at"
@@ -662,13 +664,16 @@ try:
             return web.Response(status=404)
         return web.FileResponse(p, headers={"Cache-Control": "no-cache"})
 
+    from .clown_chain import same_origin
+
     @PromptServer.instance.routes.post("/geiru_window_director/reset")
+    @same_origin                                   # it deletes a folder: same-origin requests only
     async def _route_reset(request):
         try:
             body = await request.json()
         except Exception:
             body = {}
-        name = body.get("run", "take1")
+        name = body.get("run", "take1") if isinstance(body, dict) else "take1"
         d = _run_dir(name, make=False)
         if os.path.isdir(d):
             shutil.rmtree(d, ignore_errors=True)

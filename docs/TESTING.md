@@ -17,6 +17,7 @@ with plain PyTorch, so no GPU or model download is needed.
 | Clown Chain slots and same-origin guard, Geiru Shot Counter | `tests/unit/test_chain_and_counter.py` |
 | Hybrid Windows helpers, crash protection, Window Director folder, previews and routes | `tests/unit/test_hybrid_and_director.py` |
 | `tools/compare_latents.py` | `tests/unit/test_compare_latents.py` |
+| The browser scripts: every `web/*.js` parses, and the Chain and Window Director buttons work against a fake ComfyUI frontend (needs `node`, skipped without it) | `tests/unit/test_web_js.py`, `tests/js/*.test.mjs` |
 | ComfyUI internals the pack relies on, and that the test stubs still behave like upstream | `tests/compat/test_comfy_api.py` |
 
 The balanced-attention reference takes q, k and v from the stock H3 attention block, so a change upstream in how
@@ -24,13 +25,9 @@ H3 builds them (norms, rope) also shows up as a failure. Against a real ComfyUI 
 
 ### Known bugs
 
-Two bugs from the plan have tests marked `xfail(strict=True)`:
-
-- **B1**: `test_guard_https_proxy_without_port` (Chain's same-origin check behind an HTTPS proxy).
-- **B8**: `test_counter_sibling_folder_escape` (Shot Counter's folder check).
-
-They show as `xfailed` today. Because they are strict, the run fails with `XPASS` once the bug is fixed. That is
-the reminder to remove the marker in the same commit as the fix.
+A known bug that isn't fixed yet can get a test marked `xfail(strict=True)`. It shows as `xfailed` until then.
+Because the marker is strict, the run fails with `XPASS` once the bug is fixed. That is the reminder to remove the
+marker in the same commit as the fix. (None are open now: B1 and B8 had them until 1.1.25.)
 
 ## Two modes
 

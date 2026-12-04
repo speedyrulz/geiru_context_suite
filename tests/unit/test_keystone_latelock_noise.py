@@ -325,7 +325,8 @@ def test_late_lock_follows_protection_switch():
 
 def test_noise_ramp_linear_skips_keystone_slot():
     lat = context_output()
-    out, values = noise._ramp(lat, 1.0, True, "linear")
+    out, values, why = noise._ramp(lat, 1.0, True, "linear")
+    assert why == ""
     assert values == {1: 1.0, 2: 0.8, 3: 0.6, 4: 0.4, 5: 0.2}
     vm = split(out, "noise_mask")[0]
     assert [round(float(vm[0, 0, t, 0, 0]), 3) for t in range(8)] == [0.0, 1.0, 0.8, 0.6, 0.4, 0.2, 0.0, 1.0]
@@ -335,7 +336,7 @@ def test_noise_ramp_linear_skips_keystone_slot():
 
 
 def test_noise_ramp_ease_strength_and_no_skip():
-    _, values = noise._ramp(context_output(), 0.5, False, "ease")
+    _, values, _ = noise._ramp(context_output(), 0.5, False, "ease")
     n = 7
     want = {t: round(0.5 * (1 - t / (n - 1)) ** 2, 3) for t in range(n - 1)}
     assert values == want
@@ -354,6 +355,29 @@ def test_noise_node():
     assert noise.H3ClownContextNoise().noise(first, model=m) == (first, m)
     off = dict(lat, geiru_protection=False)
     assert noise.H3ClownContextNoise().noise(off, model=m) == (off, m)
+
+
+def test_noise_says_why_it_passed_through(capsys, monkeypatch):
+    """B13: a noise mask of the wrong shape used to be reported as "nothing held (first shot?)"."""
+    first = av_latent(T, A)
+    noise.H3ClownContextNoise().noise(first)
+    assert "nothing held (first shot, or no Geiru Context before it)" in capsys.readouterr().out
+
+    lat = context_output()
+    v, a = split(lat, "noise_mask")
+    only0 = dict(lat)
+    vm = torch.ones_like(v)
+    vm[:, :, 0] = 0
+    from comfy.nested_tensor import NestedTensor
+    only0["noise_mask"] = NestedTensor((vm, a))
+    assert noise.H3ClownContextNoise().noise(only0, skip_first=True)[0] is only0
+    assert "only latent 0 is held, and skip_first leaves it alone" in capsys.readouterr().out
+
+    real = noise._carry_masks
+    monkeypatch.setattr(noise, "_carry_masks", lambda *args: [m[:, :, :, :2] if m.ndim == 5 else m for m in real(*args)])
+    assert noise.H3ClownContextNoise().noise(lat)[0] is lat
+    out = capsys.readouterr().out
+    assert "doesn't match the video latent" in out and "first shot" not in out
 
 
 def test_noise_then_keystone_keeps_both_originals():

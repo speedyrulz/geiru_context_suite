@@ -88,6 +88,16 @@ def _aligned_overlap(overlap, clip_frames):
     return max(0, min(f, clip_frames))
 
 
+def _overlap_note(requested, used, aligned_to, this_frames, other_frames, other="previous shot"):
+    """Why the overlap used isn't the one asked for: a clip too short for it, or a start off a block boundary.
+    aligned_to: the clip whose block grid the overlap is aligned to (see _aligned_overlap)."""
+    aligned = int(requested) - ((int(requested) - int(aligned_to)) % BLOCK)
+    if used < aligned:
+        return (f"overlap {requested} is longer than the clips allow (this shot {this_frames} frames, {other} "
+                f"{other_frames}) - using {used}")
+    return f"overlap {requested} doesn't start on a block boundary - using {used}"
+
+
 def _drop_blocks(drop_frames):
     """drop_frames -> whole 17-frame blocks to drop. Old workflows saved a True/False switch here."""
     if isinstance(drop_frames, bool):
@@ -265,10 +275,12 @@ class H3ClownContextExperimental:
             "head_frames": ("INT", {"default": 39, "min": 5, "max": 124, "step": 17, "round": 1,
                                     "tooltip": "Overlap in frames (use the audio overlap, e.g. 39). This shot's frames "
                                                "0..head_frames-1 line up with the previous shot's last head_frames frames."}),
-            "drop_last": ("INT", {"default": 0, "min": 0, "max": 4096, "step": 17,
+            # 39 / 17 / 0 is the recommended setup (README, Context Trim and every bundled workflow). Saved workflows keep
+            # their own values: widgets_values are stored by position.
+            "drop_last": ("INT", {"default": 17, "min": 0, "max": 4096, "step": 17,
                                    "tooltip": "Frames dropped from the END (the latest frames of the overlap) and generated freely, "
                                               + DROP_TIP + " 39 with 17 -> previous 204-225 held in this shot's 0-21; 22-38 free."}),
-            "drop_first": ("INT", {"default": 17, "min": 0, "max": 4096, "step": 17,
+            "drop_first": ("INT", {"default": 0, "min": 0, "max": 4096, "step": 17,
                                   "tooltip": "Frames dropped from the BEGINNING (the earliest frames of the overlap) and generated freely, "
                                              + DROP_TIP + " 39 with 17 -> previous 221-242 held in this shot's 17-38; 0-16 free."}),
             "hold_audio": ("BOOLEAN", {"default": True,
@@ -309,7 +321,7 @@ class H3ClownContextExperimental:
             print("[Geiru Context] degradation protection off - Keystone, Late Lock and Context Noise will pass through")
         return (out,)
 
-    def _anchor(self, latent, head_frames, drop_last=0, drop_first=17, hold_audio=True, first_shot=1,
+    def _anchor(self, latent, head_frames, drop_last=17, drop_first=0, hold_audio=True, first_shot=1,
                audio_drop_last=0, audio_feather_ticks=0, shot_number=None, previous_shot=None, **_old):
         who = "Geiru Context Experimental"
         if shot_number is not None and int(shot_number) <= int(first_shot):
@@ -336,7 +348,7 @@ class H3ClownContextExperimental:
         Lt, Ls = _frames_of(T), _frames_of(Ts)
         F_all = min(_aligned_overlap(head_frames, Ls), Lt, Ls)
         if F_all != int(head_frames):
-            print(f"[{who}] overlap {head_frames} doesn't start on a block boundary - using {F_all}")
+            print(f"[{who}] {_overlap_note(head_frames, F_all, Ls, Lt, Ls)}")
         kf, kb = _drop_fl(drop_last, drop_first, F_all, who)
         F = F_all - BLOCK * (kf + kb)          # held frames
         n = _latents_in(F_all) - 5 * (kf + kb)  # held latents
@@ -490,7 +502,7 @@ class H3BlockTailAnchorExperimental:
         Lt, Ls = _frames_of(T), _frames_of(Ts)
         F_all = min(_aligned_overlap(tail_frames, Lt), Lt, Ls)
         if F_all != int(tail_frames):
-            print(f"[{who}] overlap {tail_frames} doesn't start on a block boundary - using {F_all}")
+            print(f"[{who}] {_overlap_note(tail_frames, F_all, Lt, Lt, Ls, 'source')}")
         kf, kb = _drop_fl(drop_last, drop_first, F_all, who)
         F = F_all - BLOCK * (kf + kb)
         n = _latents_in(F_all) - 5 * (kf + kb)
@@ -576,15 +588,16 @@ class H3BlockTailAnchorExperimental:
 
 
 class H3ClownShotCounter:
-    """Shot counter for the Geiru Prophecy setup."""
+    """Shot counter for a chain: follows the Save Latent's clip_index, counts saved latents, or a classic box."""
 
     CATEGORY = CATEGORY
     RETURN_TYPES = ("INT", "INT", "BOOLEAN")
     RETURN_NAMES = ("shot_number", "previous_shot", "continuation")
     FUNCTION = "count"
-    DESCRIPTION = ("classic: shot_number is the box, and it changes by itself: fixed = never, increment = +1 each run, "
-                   "increment after accept = +1 after an accepted Prophecy run (one at a time only), "
-                   "follow motion context = copies the Save Latent's clip_index (Geiru or Motion Context) each run (read only). "
+    DESCRIPTION = ("classic: shot_number is the box, and it changes by itself: "
+                   "follow motion context (the default) = copies the Save Latent's clip_index (Geiru or Motion Context) each run (read only), "
+                   "fixed = never, increment / decrement = +1 / -1 each run, "
+                   "increment after accept = only with the Geiru Prophecy Sampler (a separate pack); without it, the same as fixed. "
                    "count saved latents: the shot is worked out when the run starts = highest saved clip in latent_prefix + 1. "
                    "A rejected Prophecy ending saves nothing, so a batch rerolls the same shot until one is accepted, then moves on. "
                    "Each new chain needs its own empty folder. "
@@ -595,28 +608,38 @@ class H3ClownShotCounter:
         return {
             "required": {
                 "shot_number": ("INT", {"default": 1, "min": 1, "max": 99999}),
-                "shot_counter": (["increment after accept", "increment", "decrement", "fixed", "follow motion context"],
-                                 {"default": "increment after accept",
-                                  "tooltip": "classic mode only. increment / decrement: +1 / -1 each time you hit run. increment after accept: +1 after an accepted Prophecy run. fixed: never. "
-                                             "follow motion context: copies the Save Latent's clip_index (Geiru or Motion Context) each run (the Chain node's count); never changes it."}),
+                # the values are saved by name in workflows: keep every one, "increment after accept" included
+                "shot_counter": (["follow motion context", "fixed", "increment", "decrement", "increment after accept"],
+                                 {"default": "follow motion context",
+                                  "tooltip": "classic mode only. follow motion context: copies the Save Latent's clip_index (Geiru or Motion Context) each run (the Chain node's count); never changes it. "
+                                             "fixed: never changes. increment / decrement: +1 / -1 each time you hit run. "
+                                             "increment after accept: needs the Geiru Prophecy Sampler (a separate pack); without it, the same as fixed."}),
                 "use_classic_counter": ("BOOLEAN", {"default": True, "label_on": "classic (the shot_number box)",
                                                     "label_off": "count saved latents",
                                                     "tooltip": "Off = shot = highest saved latent in latent_prefix + 1, worked out at run time. Works with batches."}),
-                "latent_prefix": ("STRING", {"default": "h3_prophecy_test/clip",
+                "latent_prefix": ("STRING", {"default": "h3_context/clip",
                                              "tooltip": "count mode: the Save Latent filename_prefix (files <prefix>_00001.safetensors ...)."}),
             }
         }
 
     @staticmethod
-    def _saved_shot(latent_prefix):
+    def _prefix_parts(latent_prefix):
+        """(folder, name) a Save Latent filename_prefix writes to, or None if it isn't inside the output folder.
+        Uses Load Latent's check (real paths, and a separator after the folder name, so ../output_x is outside)."""
         import folder_paths
-        out_dir = os.path.abspath(folder_paths.get_output_directory())
-        full = os.path.abspath(os.path.join(out_dir, str(latent_prefix).strip()))
-        if not full.startswith(out_dir):
+        from .geiru_latent_io import _under_root
+        root = folder_paths.get_output_directory()
+        full = _under_root(root, str(latent_prefix or "").strip())
+        if not full or full == os.path.realpath(root):
+            return None
+        return os.path.dirname(full), os.path.basename(full)
+
+    @staticmethod
+    def _saved_shot(latent_prefix):
+        parts = H3ClownShotCounter._prefix_parts(latent_prefix)
+        if parts is None or not os.path.isdir(parts[0]):
             return 0
-        folder, name = os.path.dirname(full), os.path.basename(full)
-        if not os.path.isdir(folder):
-            return 0
+        folder, name = parts
         pat = re.compile(re.escape(name) + r"_(\d{5})\.safetensors$")
         nums = [int(m.group(1)) for f in os.listdir(folder) for m in [pat.match(f)] if m]
         return max(nums) if nums else 0
@@ -624,12 +647,10 @@ class H3ClownShotCounter:
     @staticmethod
     def _auto_mode_only(latent_prefix):
         """True if the folder only has auto-mode saves (name_00001_.safetensors), which the count ignores."""
-        import folder_paths
-        out_dir = os.path.abspath(folder_paths.get_output_directory())
-        full = os.path.abspath(os.path.join(out_dir, str(latent_prefix).strip()))
-        folder, name = os.path.dirname(full), os.path.basename(full)
-        if not full.startswith(out_dir) or not os.path.isdir(folder):
+        parts = H3ClownShotCounter._prefix_parts(latent_prefix)
+        if parts is None or not os.path.isdir(parts[0]):
             return False
+        folder, name = parts
         auto = re.compile(re.escape(name) + r"_\d{5}_\.safetensors$")
         return any(auto.match(f) for f in os.listdir(folder))
 
