@@ -180,6 +180,16 @@ def counter(*args, **kw):
     return nodes.H3ClownShotCounter().count(*args, **kw)
 
 
+def test_counter_defaults():
+    """B5: the default follows the Save Latent (the bundled chains all do), with Save Latent's own prefix."""
+    req = nodes.H3ClownShotCounter.INPUT_TYPES()["required"]
+    modes, opts = req["shot_counter"]
+    assert opts["default"] == "follow motion context" == modes[0]
+    assert set(modes) == {"follow motion context", "fixed", "increment", "decrement", "increment after accept"}
+    assert req["latent_prefix"][1]["default"] == "h3_context/clip"
+    assert list(req) == ["shot_number", "shot_counter", "use_classic_counter", "latent_prefix"]   # saved by position
+
+
 def test_classic_counter():
     res = counter(5, "fixed", True)
     assert res["result"] == (5, 4, True)

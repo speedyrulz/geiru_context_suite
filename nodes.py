@@ -576,15 +576,16 @@ class H3BlockTailAnchorExperimental:
 
 
 class H3ClownShotCounter:
-    """Shot counter for the Geiru Prophecy setup."""
+    """Shot counter for a chain: follows the Save Latent's clip_index, counts saved latents, or a classic box."""
 
     CATEGORY = CATEGORY
     RETURN_TYPES = ("INT", "INT", "BOOLEAN")
     RETURN_NAMES = ("shot_number", "previous_shot", "continuation")
     FUNCTION = "count"
-    DESCRIPTION = ("classic: shot_number is the box, and it changes by itself: fixed = never, increment = +1 each run, "
-                   "increment after accept = +1 after an accepted Prophecy run (one at a time only), "
-                   "follow motion context = copies the Save Latent's clip_index (Geiru or Motion Context) each run (read only). "
+    DESCRIPTION = ("classic: shot_number is the box, and it changes by itself: "
+                   "follow motion context (the default) = copies the Save Latent's clip_index (Geiru or Motion Context) each run (read only), "
+                   "fixed = never, increment / decrement = +1 / -1 each run, "
+                   "increment after accept = only with the Geiru Prophecy Sampler (a separate pack); without it, the same as fixed. "
                    "count saved latents: the shot is worked out when the run starts = highest saved clip in latent_prefix + 1. "
                    "A rejected Prophecy ending saves nothing, so a batch rerolls the same shot until one is accepted, then moves on. "
                    "Each new chain needs its own empty folder. "
@@ -595,14 +596,16 @@ class H3ClownShotCounter:
         return {
             "required": {
                 "shot_number": ("INT", {"default": 1, "min": 1, "max": 99999}),
-                "shot_counter": (["increment after accept", "increment", "decrement", "fixed", "follow motion context"],
-                                 {"default": "increment after accept",
-                                  "tooltip": "classic mode only. increment / decrement: +1 / -1 each time you hit run. increment after accept: +1 after an accepted Prophecy run. fixed: never. "
-                                             "follow motion context: copies the Save Latent's clip_index (Geiru or Motion Context) each run (the Chain node's count); never changes it."}),
+                # the values are saved by name in workflows: keep every one, "increment after accept" included
+                "shot_counter": (["follow motion context", "fixed", "increment", "decrement", "increment after accept"],
+                                 {"default": "follow motion context",
+                                  "tooltip": "classic mode only. follow motion context: copies the Save Latent's clip_index (Geiru or Motion Context) each run (the Chain node's count); never changes it. "
+                                             "fixed: never changes. increment / decrement: +1 / -1 each time you hit run. "
+                                             "increment after accept: needs the Geiru Prophecy Sampler (a separate pack); without it, the same as fixed."}),
                 "use_classic_counter": ("BOOLEAN", {"default": True, "label_on": "classic (the shot_number box)",
                                                     "label_off": "count saved latents",
                                                     "tooltip": "Off = shot = highest saved latent in latent_prefix + 1, worked out at run time. Works with batches."}),
-                "latent_prefix": ("STRING", {"default": "h3_prophecy_test/clip",
+                "latent_prefix": ("STRING", {"default": "h3_context/clip",
                                              "tooltip": "count mode: the Save Latent filename_prefix (files <prefix>_00001.safetensors ...)."}),
             }
         }

@@ -184,7 +184,7 @@ Like Geiru Context, but holds a source's frames at the end of the shot. **Recomm
 
 | Setting | Meaning |
 |---|---|
-| `use_classic_counter` on | The `shot_number` box is the shot (`increment`, `decrement`, `fixed`, or `follow motion context`). |
+| `use_classic_counter` on | The `shot_number` box is the shot. `follow motion context` (the default) copies the Save Latent's `clip_index` each run, so it follows Geiru Chain. The others are `fixed`, `increment` and `decrement`. `increment after accept` only works with the separate Geiru Prophecy Sampler; without it, it's the same as `fixed`. |
 | `use_classic_counter` off | The shot is the highest saved latent in `latent_prefix` + 1. |
 
 ## Geiru Chain
