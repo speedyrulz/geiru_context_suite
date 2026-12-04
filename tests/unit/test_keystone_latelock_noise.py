@@ -503,3 +503,19 @@ def test_source_clip_from_geiru_load_latent_reloads_after_a_re_roll(out_dirs, mo
     out, _ = graft(context_output(), keyframe=None, latent_folder="chain")
     assert len(reads) == 2 and v0(out)[0].item() == SRC * 2
     assert path is not None
+
+
+# ---------------------------------------------------------------- P6: held latents found in one go
+
+def test_held_latents_match_the_per_latent_check():
+    lat = context_output()
+    vm, am = split(lat, "noise_mask")
+    vm = vm.clone()
+    vm[:, :, 9] = 0.49                                              # below 0.5 everywhere: held
+    vm[:, :, 10] = 0.0
+    vm[0, 3, 10, 1, 2] = 0.6                                        # one value at 0.5 or more: not held
+    lat = dict(lat, noise_mask=type(lat["noise_mask"])((vm, am)))      # NestedTensor, like Geiru Context's
+    old = [t for t in range(vm.shape[2]) if float(vm[:, :, t:t + 1].max()) < 0.5]   # the 1.1.x check
+    assert old == [0, 1, 2, 3, 4, 5, 6, 9]
+    _, values, _ = noise._ramp(lat, 1.0, False, "linear")
+    assert list(values) == old[:-1]                                 # the last held latent gets no noise (the join)
