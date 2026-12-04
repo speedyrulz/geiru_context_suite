@@ -206,7 +206,7 @@ def test_context_widget_order():
 
 # ---------------------------------------------------------------- Geiru Anchoring
 
-def test_anchoring_defaults_drop_last_17(shots):
+def test_anchoring_drop_last_17(shots):
     """39 / drop_last 17: this shot's latents 60..66 <- source 0..6; audio: the last 65 steps <- source 0..64."""
     lat, src = shots
     out = anc(lat, src)
@@ -225,6 +225,35 @@ def test_anchoring_drop_first_17(shots):
     v, _ = split(out)
     assert held_latents(split(out, "noise_mask")[0]) == list(range(65, 72))
     assert video_index(v)[65:72] == [PREV + i for i in range(5, 12)]
+
+
+def test_anchoring_defaults_mirror_context(shots):
+    """39 / drop_last 0 / drop_first 17: the mirror of Context's drop_last 17, as in the bundled Context + Anchoring
+    chain. The free 17 frames lead into the held ones; the held ones run to the end of the shot."""
+    req = nodes.H3BlockTailAnchorExperimental.INPUT_TYPES()["required"]
+    assert (req["tail_frames"][1]["default"], req["drop_last"][1]["default"], req["drop_first"][1]["default"]) == (39, 0, 17)
+    lat, src = shots
+    out = nodes.H3BlockTailAnchorExperimental().anchor(lat, 39, next_shot=src, shot_number=2)[0]
+    assert held_latents(split(out, "noise_mask")[0]) == list(range(65, 72))
+    assert video_index(split(out)[0])[65:72] == [PREV + i for i in range(5, 12)]
+
+
+def test_default_settings_join_without_a_seam():
+    """With every node at its defaults, Context Trim cuts this shot right after a frame Anchoring held, and that
+    frame is the one just before the first frame Trim keeps of the next shot. (tail_frames 56 would show 17 frames
+    twice.)"""
+    trim = load("geiru_context_trim").GeiruH3ContextTrimExperimental.INPUT_TYPES()["required"]
+    overlap, drop = trim["overlap_frames"][1]["default"], trim["drop_last"][1]["default"]
+    anc_req = nodes.H3BlockTailAnchorExperimental.INPUT_TYPES()["required"]
+    tail, a_last, a_first = (anc_req[k][1]["default"] for k in ("tail_frames", "drop_last", "drop_first"))
+    ctx_req = nodes.H3ClownContextExperimental.INPUT_TYPES()["required"]
+    assert ctx_req["head_frames"][1]["default"] == tail == overlap
+    L = nodes._frames_of(T)
+    last_shown = L - drop - 1                       # Trim cuts the last `drop` frames of this shot
+    first_next = overlap - drop                     # ... and the first overlap - drop frames of the next one
+    held = range(L - tail + a_first, L - a_last)    # this shot's frames Anchoring holds
+    assert last_shown in held
+    assert last_shown - (L - tail) == first_next - 1
 
 
 def test_anchoring_audio_drop_first_and_feather(shots):

@@ -180,7 +180,7 @@ Goes between Keystone and the sampler. For the first `swap_step` steps the slot 
 
 ## Geiru Anchoring
 
-Like Geiru Context, but holds a source's frames at the end of the shot. **Recommended:** `tail_frames` 56, `drop_first` 17 (must hold more frames than Context). Keystone and Late Lock skip the capstone when Anchoring is used.
+Like Geiru Context, but holds a source's frames at the end of the shot. **Recommended** (the defaults): `tail_frames` 39, `drop_first` 17, the mirror of Context's `drop_last` 17. The shot's last 22 frames hold the source's frames 17-38, and the 17 frames before them are made fresh to lead into them. Keep `tail_frames` the same as Context Trim's `overlap_frames`: with 56 against Trim's 39, the join shows 17 frames twice. Keystone and Late Lock skip the capstone when Anchoring is used.
 
 ## Geiru Shot Counter
 
