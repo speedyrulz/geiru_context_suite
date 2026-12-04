@@ -59,7 +59,7 @@ def _late_path(d, t):
 
 # ---------------------------------------------------------------- window files
 # window_NNN.pt: the latents window NNN made (idx, st, pins, preview, pass; key and cap on window 1). Its later steps
-# (keep_late_steps) go in window_NNN_late.pt, which only Blend all reads. preview isn't stored when it's the same as
+# (keep_late_steps) go in window_NNN_late.pt, which only Blend all and Replace read. preview isn't stored when it's the same as
 # pins (the usual case). Windows saved before 1.2.0 keep everything in window_NNN.pt and still load.
 
 _CACHE = {}              # path -> (file stamp, window): the current take's windows, each read from disk once

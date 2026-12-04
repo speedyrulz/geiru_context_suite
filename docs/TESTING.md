@@ -125,6 +125,18 @@ and the largest and mean difference. For the video it also prints the first and 
 0 = identical, 1 = different, 2 = could not compare. `--atol` / `--rtol` allow a tolerance, for example for a change
 that is expected to reorder floating-point sums.
 
+Tips from the 1.2.0 check (see `docs/UPDATE_PLAN.md`, Phase 2):
+- Render the "before" side twice, in two ComfyUI processes, before comparing with "after". If those two differ, the
+  setup isn't deterministic, and a before/after difference says nothing about the change.
+- The bundled workflows use LoRAs and attention nodes from other packs. For an A/B, a prompt with only ComfyUI's own
+  H3 nodes (Reference to Video, Sigma Shift, Basic Guider, Sampler Custom Advanced) and this pack's nodes is enough,
+  at a small size (512x288) and with a fixed seed.
+- Change one thing between the two sides: point `custom_nodes` at the old or new copy of the pack, restart ComfyUI,
+  and use a separate `--output-directory` per side so crash protection and Window Director files don't mix.
+- To test crash protection, kill ComfyUI (SIGKILL) once the first window file appears under
+  `output/geiru_hybrid_progress/crash_protection/`, start it again and queue the same prompt. The result must match
+  a run that wasn't stopped.
+
 ## Adding tests
 
 - Import the pack's modules with `load("module_name")` from `tests/_harness.py`, not with a plain `import`.

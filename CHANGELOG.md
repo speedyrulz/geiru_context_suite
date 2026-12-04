@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.2.0
+
+Faster and lighter on disk, with the same output: seeded renders give the same latents as 1.1.25, bit for bit (checked on a GPU, see below). Saved workflows keep their settings.
+
+### Geiru Hybrid Windows
+- **Crash protection writes about 16x less.** After every window it saved the whole video's progress again. Now each window saves only the latents it made, plus a small manifest. A 2-minute 720p run with 16 windows wrote 9.4 GB and spent 9.1 s saving; now 0.6 GB and 0.4 s. A crashed run picks up exactly where it was.
+- Progress saved by 1.1.x can't be picked up. It is removed, with a message in the console.
+
+### Geiru Window Director
+- **Each window file is read once per take**, not again on every press. A 16-window take with `keep_late_steps` on read 13.4 GB from disk over its presses; now it reads nothing back while ComfyUI stays up. After a restart, Rewind to window 16 reads 0.5 GB instead of 1.6 GB.
+- With `keep_late_steps`, a window's later steps go in their own file (`window_NNN_late.pt`), read only by Blend all and Replace.
+- A window's preview isn't stored when it's the same as its pinned latents (the usual case).
+- Takes saved by 1.1.x still load.
+
+### Geiru Keystone, Late Lock, Context Noise
+- **Keystone keeps the source clip** until its file changes, instead of loading the whole clip again for every shot. A re-rolled source clip is loaded again.
+- **One restore step after sampling** instead of one per node. Context Noise, Keystone and Late Lock each added their own, so the finished latent was unpacked, copied and packed two or three times.
+- Context Noise finds the held latents with one GPU sync instead of one per latent.
+
+### New defaults
+- **Geiru Anchoring:** `drop_last` 0 / `drop_first` 17, the mirror of Context's `drop_last` 17, as in the bundled Context + Anchoring workflows. The README now recommends `tail_frames` 39 (the same as Context Trim's `overlap_frames`): with 56 against Trim's 39, every join showed 17 frames twice.
+
+### Checked on a GPU
+Seeded renders on an RTX 5060 Ti (16 GB) with the H3 Ref2VA int8 model (512x288, 8 steps, er_sde), compared with `tools/compare_latents.py`. All 20 latents were bit-identical to 1.1.25's:
+- Hybrid Windows: 294 frames in 3 windows, with keystone swap and the back capstone.
+- The same run with ComfyUI killed after window 1 and started again. It picked up at window 2 and gave the same latents as the run that wasn't stopped.
+- Window Director: 14 presses on one take. These were Run, Approve, Blend all, Blend all from a later step (`keep_late_steps`), Replace, Rewind with a new seed, and a Re-roll after the blend.
+- A 3-shot chain through Context, Context Noise, Keystone, Late Lock and Keystone Attention. Shot 3 used the kept source clip.
+
 ## 1.1.25
 
 Bug fixes. Saved workflows keep their settings: the new defaults only apply to nodes you add from now on.
