@@ -213,7 +213,7 @@ Copies of the Save Latent and Load Latent nodes from **NikoDemon80**'s [ComfyUI-
 
 ## Geiru Context Trim
 
-Goes between the decode and the video save. With `overlap_frames` 39 and `drop_last` 17 (the same as Geiru Context), it cuts the held 22 frames off the front of every clip but the first, and 17 off the end of every clip but the last, so the saved clips join back to back. Sound is cut to match. Connect the Shot Counter's `shot_number` and set `first_shot` / `last_shot` so the first and last clips keep their ends. The sound trimming follows the Trim node in nikodemon's Motion Context.
+Goes between the decode and the video save. With `overlap_frames` 39 and `drop_last` 17 (the same as Geiru Context), it cuts the held 22 frames off the front of every clip but the first, and 17 off the end of every clip but the last, so the saved clips join back to back. Sound is cut to match. Connect the Shot Counter's `shot_number` and set `first_shot` / `last_shot` so the first and last clips keep their ends. When the chain runs until Stop, leave `last_shot` at 0 (the default): every clip's end is cut, and `tail_images` / `tail_audio` hold the cut 17 frames. Save the latest one and add it after the final clip once the chain stops. The sound trimming follows the Trim node in nikodemon's Motion Context.
 
 ## Example workflows
 
