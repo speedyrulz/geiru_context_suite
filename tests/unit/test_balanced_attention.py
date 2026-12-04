@@ -356,6 +356,25 @@ def test_wrapper_without_mask():
     assert topts[ka.KEY]["key"] is None
 
 
+@pytest.mark.parametrize("mod", [ka, hka], ids=["keystone_attention", "hybrid"])
+def test_wrapper_without_transformer_options_keeps_no_state(mod):
+    """B10: called without transformer_options, the wrapper wrote its state into a shared default dict."""
+    m2 = patch(mod, make_patcher(make_model(make_attention())), 20.0, False)
+    wrapper = m2.get_wrappers(pe.WrappersMP.DIFFUSION_MODEL, mod.KEY)[0]
+    seen = []
+
+    def executor(x, timestep, context, transformer_options, *args, **kwargs):
+        seen.append(transformer_options)
+
+    x = torch.zeros(1, 24, LT, LH, LW)
+    wrapper(executor, x, torch.zeros(1), None, denoise_mask=denoise_mask())
+    wrapper(executor, x, torch.zeros(1), None)
+    assert seen[0] is not seen[1]
+    assert seen[0][mod.KEY]["key"] is not None and seen[1][mod.KEY]["key"] is None
+    import inspect
+    assert inspect.signature(wrapper).parameters["transformer_options"].default is None
+
+
 def test_capstone_from_the_back():
     """Keystone's back latent tacked on: the model sees one more latent than the mask, and that one is the anchor."""
     m = make_patcher(make_model(make_attention()))

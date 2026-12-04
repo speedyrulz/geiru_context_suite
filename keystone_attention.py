@@ -405,7 +405,9 @@ class GeiruKeystoneAttention:
                 topts["patches_replace"] = {**replace, "dit": new}
 
         # 1) wrapper: per model call, find the keystone rows and the context rows (video rows only)
-        def wrapper(executor, x, timestep, context, transformer_options={}, *args, **kwargs):
+        def wrapper(executor, x, timestep, context, transformer_options=None, *args, **kwargs):
+            if transformer_options is None:            # a fresh dict each call: state is written to it
+                transformer_options = {}
             state = {"key": None, "ctx": None, "cache": {}, "on": True}
             try:
                 v = x[0] if isinstance(x, (list, tuple)) else x
@@ -624,7 +626,9 @@ class GeiruKeystoneAttention:
                 # below checks), otherwise the same two passes as any other attention
                 return ("flash" if not picked and default == "attention_pytorch" else "own"), own
 
-            def forward(self, x, rope_freqs=None, transformer_options={}):
+            def forward(self, x, rope_freqs=None, transformer_options=None):
+                if transformer_options is None:
+                    transformer_options = {}
                 topts = transformer_options if isinstance(transformer_options, dict) else {}
                 state = topts.get(KEY)
                 if not state or not state.get("on", True) or state.get("key") is None:
