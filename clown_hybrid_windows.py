@@ -44,12 +44,14 @@ import comfy.patcher_extension
 import comfy.utils
 
 from .nodes import _split
-from .hybrid_keystone_attention import add_keystone_attention, parse_blocks, _ranges, LIGHTING_BLOCKS, BLOCK_MODES as KA_BLOCK_MODES
+from .geiru_balanced_attention import add_keystone_attention, parse_blocks, _ranges, LIGHTING_BLOCKS, BLOCK_MODES as KA_BLOCK_MODES
 
 KA_TAKE_FROM = ["context slice", "whole pie"]
 
 CATEGORY = "Geiru Context Suite"
 WHO = "Geiru Hybrid Windows"
+KA_WHO = "Geiru Hybrid Windows: keystone attention"
+KA_KEY = "geiru_hybrid_keystone_attention"  # its own key, so Geiru Keystone Attention can sit on the same model
 PROGRESS_DIR = "geiru_hybrid_progress"     # in ComfyUI's output folder
 PROGRESS_RUN = "crash_protection"          # in it: progress.pt, plus one file per window with only the latents it made
 LEGACY_FILE = "crash_protection.pt"        # 1.1.x saved the whole video after every window in this one file
@@ -1202,7 +1204,7 @@ class H3ClownHybridWindows:
         handler.crash_protection = bool(crash_protection)
         m = model.clone()
         m.model_options["context_handler"] = handler
-        ka_blocks = parse_blocks(LIGHTING_BLOCKS if block_mode == "lighting blocks" else blocks)
+        ka_blocks = parse_blocks(LIGHTING_BLOCKS if block_mode == "lighting blocks" else blocks, who=KA_WHO)
         ka_on = bool(keystone_attention) and bool(keystone_swap) and abs(float(balance) - 1.0) > 1e-6 and bool(ka_blocks)
         ka_whole = str(take_from).strip().lower().startswith("whole")
         handler.ka_settings = {"keystone_attention": ka_on, "balance": float(balance), "blocks": _ranges(ka_blocks),
@@ -1219,8 +1221,10 @@ class H3ClownHybridWindows:
                 if _h.capstone is not None and lt == _h.ka_len + 1:
                     out.append(lt - 1)               # window 1's capstone, tacked on the back (locked)
                 return out
-            m = add_keystone_attention(m, float(balance), ka_blocks, anchors, whole=ka_whole,
-                                       head_chunks=int(head_chunks or 0))
+            with_ka = add_keystone_attention(m, float(balance), ka_blocks, anchors, whole=ka_whole,
+                                             head_chunks=int(head_chunks or 0), patch_key=KA_KEY, who=KA_WHO)
+            if with_ka is None:
+                print(f"[{KA_WHO}] model doesn't look like MiniMax H3 - keystone attention not added")
         if handler.back_capstone:
             m.set_model_unet_function_wrapper(_make_capstone_wrapper(handler, m.model_options.get("model_function_wrapper")))
         cw.create_prepare_sampling_wrapper(m)

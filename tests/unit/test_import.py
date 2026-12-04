@@ -38,8 +38,12 @@ def test_module_imports_with_node_mappings(name):
 
 
 def test_helper_module_imports():
-    mod = load("hybrid_keystone_attention")
+    mod = load("geiru_balanced_attention")
     assert callable(mod.add_keystone_attention)
+    # one engine: the node and Hybrid Windows both use it, each with its own key
+    assert load("keystone_attention").add_keystone_attention is mod.add_keystone_attention
+    assert load("clown_hybrid_windows").add_keystone_attention is mod.add_keystone_attention
+    assert load("keystone_attention").KEY != load("clown_hybrid_windows").KA_KEY
 
 
 def test_package_init_exports_every_node():

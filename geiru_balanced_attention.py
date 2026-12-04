@@ -1,11 +1,22 @@
-"""Keystone attention for Geiru Hybrid Windows (the same balanced attention as Geiru Keystone Attention).
+"""Balanced attention: the engine behind Geiru Keystone Attention and Hybrid Windows' keystone_attention.
 
-Inside each window's own steps, the keystone (window 1's finished frame 0, locked into the window's first slot) and
-the overlap carried from the windows before (the context) are both locked latents. On the chosen blocks, the slice of
-attention shared by those two is re-split so the keystone gets `balance` times its normal pull and the context gives
-up exactly what the keystone gains. Everything else (prompt, references, audio, new frames) is untouched.
-Off on the blend steps (no keystone there) and on window 1 (no keystone yet).
+Every token's attention is one pie that adds up to 100%: prompt, reference pictures, audio, the new frames,
+the carried context (held frames from the last clip, or the overlap from the windows before) and the keystone.
+Only the slice shared by the keystone and the carried context changes: inside it, `balance` moves attention from
+the context to the keystone (balance > 1) or back (balance < 1). Prompt, references, audio and the new frames keep
+exactly what they would normally get. With "whole pie" the keystone's extra pull comes from everything instead.
+
+How it works (per attention call, per token, per head, exact):
+- One normal attention pass, with two extra value channels that read out the keystone's share (pK) and the
+  context's share (pC) of each token's attention.
+- Two small passes over only the keystone keys and only the context keys give what each part contributes.
+- Inside the shared slice S = pK + pC, the keystone gets S * b*pK / (b*pK + pC) instead of pK; the context
+  gets the rest of S. The output is corrected by that shift. Everything outside S is untouched.
+
+add_keystone_attention() puts it on a model. Each caller passes its own patch_key (so Keystone Attention and Hybrid
+Windows' keystone attention can be on the same model) and its own name for the console.
 """
+
 import logging
 import math
 import re
@@ -19,12 +30,11 @@ import comfy.model_management
 import comfy.patcher_extension
 import comfy.quant_ops
 
-WHO = "Geiru Hybrid Windows: keystone attention"
-KEY = "geiru_hybrid_keystone_attention"
-BLEND_SLICE = 8192      # tokens per slice in the last step of the balance (keeps its temporaries small)
-
+WHO = "Geiru Keystone Attention"
+KEY = "geiru_keystone_balance"
 
 # Which ways of doing the balanced attention work on this machine: None = not tried yet, True / False once known.
+# One table for every caller: a way that fails for one fails for all.
 _WORKS = {"sage": None, "own": None, "torch": None, "mask": None, "flash": None}
 _HAS_FLASH = {}
 
@@ -123,7 +133,7 @@ def _is_oom(exc):
     return isinstance(exc, getattr(comfy.model_management, "OOM_EXCEPTION", ())) or "out of memory" in str(exc).lower()
 
 
-def _by_head_groups(run, put, sizes, heads=None, where="head_chunks"):
+def _by_head_groups(run, put, sizes, heads=None, where="head_chunks", who=WHO):
     """Do the attention one head group at a time (heads are independent, so the result is the same), in the groups
     the user's head_chunks gives. If a group doesn't fit on the card, the out-of-memory error is passed on as it is
     (nothing is caught and carried on with: that aborted ComfyUI on PyTorch's cudaMallocAsync allocator, seen by TSC),
@@ -139,18 +149,18 @@ def _by_head_groups(run, put, sizes, heads=None, where="head_chunks"):
             if _is_oom(exc):
                 if size <= 1:
                     logging.warning("[%s] out of memory in this node's attention, already at one head at a time: "
-                                    "this clip doesn't fit on the card with these settings", WHO)
+                                    "this clip doesn't fit on the card with these settings", who)
                 else:
                     logging.warning("[%s] out of memory in this node's attention with %s at %d (%d heads at a "
                                     "time). Raise %s (try %d) so it's done in smaller pieces and needs less "
-                                    "memory", WHO, where, chunks, size, where, min(heads, chunks * 2))
+                                    "memory", who, where, chunks, size, where, min(heads, chunks * 2))
             raise
         put(a, b, o)
         del o
         hs = b
 
 
-def _try(name, what, fn):
+def _try(name, what, fn, who=WHO):
     """Run one way of doing the balanced attention. The first time it fails it's switched off (and the next way is
     used); once it has worked, a later error is a real one and is raised."""
     if _WORKS[name] is False:
@@ -162,23 +172,27 @@ def _try(name, what, fn):
             raise
         _WORKS[name] = False
         logging.warning("[%s] %s doesn't work here (%s), using the next way (slower) until ComfyUI restarts",
-                        WHO, what, exc)
+                        who, what, exc)
         return None
     if _WORKS[name] is None:
         _WORKS[name] = True
-        logging.info("[%s] balanced attention: %s", WHO, what)
+        logging.info("[%s] balanced attention: %s", who, what)
     return r
+
 
 class _Skip(Exception):
     pass
 
 
+BLEND_SLICE = 8192      # tokens per slice in the last step of the balance (keeps its temporaries small)
+
 # The blocks found to carry brightness on H3 (block search, Nov 2026): balance on these 13 holds a chain's brightness.
 LIGHTING_BLOCKS = "31-33, 36-44, 47"
 BLOCK_MODES = ["lighting blocks", "custom blocks"]
+TAKE_FROM = ["context slice", "whole pie"]
 
 
-def parse_blocks(text):
+def parse_blocks(text, who=WHO):
     """'31-33, 36-44, 47' or '31,32,33' or '31 - 33 ,47' -> sorted list of block numbers. Spaces don't matter."""
     text = re.sub(r"\s*-\s*", "-", str(text or ""))
     out = set()
@@ -192,7 +206,7 @@ def parse_blocks(text):
         elif part.isdigit():
             out.add(int(part))
         else:
-            raise ValueError(f"[{WHO}] can't read '{part}' in blocks. Use numbers and ranges, like 31-33, 36-44, 47")
+            raise ValueError(f"[{who}] can't read '{part}' in blocks. Use numbers and ranges, like 31-33, 36-44, 47")
     return sorted(out)
 
 
@@ -221,11 +235,19 @@ def _held_video_latents(denoise_mask, latent_t):
     return m < 0.5
 
 
-def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chunks=0):
-    """Put keystone attention on model patcher m (already a clone), on blocks `chosen`.
-    anchors_fn(lt): the window-local latents that are keystones on this model call (or None = off for this call);
-    anchors_fn(None) is asked first, as a quick on/off check.
-    whole: take the keystone's extra pull from the whole attention, not only from the overlap (the context slice)."""
+def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chunks=0, patch_key=KEY,
+                           who=WHO):
+    """Put keystone attention on model patcher m (already a clone), on blocks `chosen`. Returns m, or None (and m
+    is left as it was) when the model isn't MiniMax H3.
+    anchors_fn(lt): the latents that are keystones on this model call, as indexes into its lt video latents
+    (negative counts from the back), or None = off for this call. anchors_fn(None) is asked first, as a quick on/off
+    check.
+    whole: take the keystone's extra pull from the whole attention, not only from the context slice.
+    patch_key: the key of this caller's wrapper and per-call state. who: its name in the console."""
+    diffusion_model = m.get_model_object("diffusion_model")
+    h3_blocks = getattr(diffusion_model, "blocks", None)
+    if not h3_blocks or not hasattr(h3_blocks[0], "attn") or not hasattr(h3_blocks[0].attn, "qkv_proj"):
+        return None
     b = float(balance)
     stats = {"logged": False}
 
@@ -248,7 +270,7 @@ def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chu
                 if _skips_attention(_fn):
                     # a whole-block replacement that does its own attention (MAINodes' H3 Streamed Blocks)
                     topts = args.get("transformer_options") or {}
-                    st = topts.get(KEY)
+                    st = topts.get(patch_key)
                     if not (st and st.get("on", True) and st.get("key") is not None):
                         return _fn(args, extra)
                     idx = indices(topts, args["img"].shape[0], args["img"].device)
@@ -260,7 +282,7 @@ def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chu
                         if not stats.get("stream_note"):
                             stats["stream_note"] = True
                             logging.info("[%s] H3 Streamed Blocks is on: this node's blocks (%s) stay streamed, "
-                                         "with the balance applied to each chunk's attention", WHO, _ranges(chosen))
+                                         "with the balance applied to each chunk's attention", who, _ranges(chosen))
                         ki, ci = idx
                         before = topts.get("optimized_attention_override")
                         if before is not None:
@@ -303,7 +325,7 @@ def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chu
                         stats["stream_note"] = True
                         logging.info("[%s] H3 Streamed Blocks is on: on keystone calls this node's blocks "
                                      "(%s) run H3's normal block so the balance applies (more memory on "
-                                     "those blocks); every other block stays streamed", WHO, _ranges(chosen))
+                                     "those blocks); every other block stays streamed", who, _ranges(chosen))
                     # run the block itself (not ComfyUI's original_block, which also passes attention=,
                     # a keyword some block patches, e.g. Kijai's Low VRAM block, don't take)
                     blk = m.get_model_object("diffusion_model").blocks[_i]
@@ -311,14 +333,14 @@ def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chu
                                        transformer_options=topts)}
 
                 def plain(a):
-                    st = (a.get("transformer_options") or {}).get(KEY)
+                    st = (a.get("transformer_options") or {}).get(patch_key)
                     if a.get("attention") is not None and st and st.get("on", True) and st.get("key") is not None:
                         a = {k: v for k, v in a.items() if k != "attention"}
                         if not stats.get("sparse_note"):
                             stats["sparse_note"] = True
                             logging.info("[%s] sparse attention is on: this node's blocks (%s) stay on normal "
                                          "attention so the balance applies; the other blocks stay sparse",
-                                         WHO, _ranges(chosen))
+                                         who, _ranges(chosen))
                     return original(a)
                 return _fn(args, {**extra, "original_block": plain})
             run._geiru_keeps_dense = True
@@ -355,19 +377,19 @@ def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chu
         except _Skip:
             pass
         except Exception as exc:
-            logging.warning("[%s] could not read the noise mask: %s", WHO, exc)
-        transformer_options[KEY] = state
+            logging.warning("[%s] could not read the noise mask: %s", who, exc)
+        transformer_options[patch_key] = state
         if state["key"] is not None:
             try:
                 keep_dense(transformer_options)
             except Exception as exc:
-                logging.warning("[%s] could not keep its blocks off sparse attention: %s", WHO, exc)
+                logging.warning("[%s] could not keep its blocks off sparse attention: %s", who, exc)
         return executor(x, timestep, context, transformer_options, *args, **kwargs)
 
-    m.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, KEY, wrapper)
+    m.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, patch_key, wrapper)
 
     def indices(topts, seq_len, device):
-        state = topts.get(KEY)
+        state = topts.get(patch_key)
         layout = topts.get("minimax_h3_layout")
         if not state or not state.get("on", True) or state["key"] is None or layout is None or getattr(layout, "seq_len", None) != seq_len:
             return None
@@ -389,6 +411,8 @@ def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chu
     #    each contribute (two small passes over only those keys). The ways, fastest that fits first:
     #    - "sage": where Sage is this block's attention. One Sage pass that also returns each row's log-sum-exp;
     #      the shares are exp(log-sum-exp of that part - log-sum-exp of everything).
+    #    - "flash": ComfyUI's PyTorch attention where PyTorch has its flash kernel. One flash pass that also returns
+    #      each row's log-sum-exp, like Sage.
     #    - "own": any other attention the model is set to (PyTorch, Comfy Kitchen, ...). That attention runs
     #      twice: the normal pass, and once more over two marker channels, which reads the shares straight out.
     #    - "torch": PyTorch's memory-efficient kernel for everything (it returns the log-sum-exp too).
@@ -404,7 +428,7 @@ def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chu
                 row = torch.zeros([1, S_len], dtype=kb.dtype, device=kb.device)
                 row[0, ki] = math.log(max(b, 1e-6))
                 return own(qb, kb, vb, mask=row)
-            out = _try("mask", "a bias on the keystone, in the attention the model is set to", with_bias)
+            out = _try("mask", "a bias on the keystone, in the attention the model is set to", with_bias, who)
             if out is not None:
                 if not stats["logged"]:
                     stats["logged"] = True
@@ -414,7 +438,7 @@ def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chu
                         pK = torch.exp(lseK - lse)
                         log_shares(blk, ki, pK, b * pK / (1.0 + (b - 1.0) * pK))
                     except Exception:
-                        logging.info("[%s] balance x%.2f from the whole pie on block %s", WHO, b, blk)
+                        logging.info("[%s] balance x%.2f from the whole pie on block %s", who, b, blk)
                 return _flat(out, into)
         kK, vK = kb.index_select(2, ki), vb.index_select(2, ki)
         kC, vC = (None, None) if whole else (kb.index_select(2, ci), vb.index_select(2, ci))
@@ -444,13 +468,14 @@ def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chu
         r = None
         if route == "flash":
             r = _try("flash", "PyTorch's flash kernel, one pass",
-                     lambda: with_lse(lambda: _flash_lse(qb, kb, vb, scale), _flash_lse))
+                     lambda: with_lse(lambda: _flash_lse(qb, kb, vb, scale), _flash_lse), who)
         if route == "sage":
-            r = _try("sage", "Sage", lambda: with_lse(lambda: _sage_lse(qb, kb, vb, scale)))
+            r = _try("sage", "Sage", lambda: with_lse(lambda: _sage_lse(qb, kb, vb, scale)), who)
         if r is None and own is not None and route in ("sage", "own", "flash"):
-            r = _try("own", "the attention the model is set to", with_own)
+            r = _try("own", "the attention the model is set to", with_own, who)
         if r is None:
-            r = _try("torch", "PyTorch's memory-efficient kernel", lambda: with_lse(lambda: _torch_lse(qb, kb, vb, scale)))
+            r = _try("torch", "PyTorch's memory-efficient kernel", lambda: with_lse(lambda: _torch_lse(qb, kb, vb, scale)),
+                     who)
         if r is not None:
             out, oK, oC, pK, pC = r
             return finish(out, oK, oC, pK, pC, ki, ci, blk, B, T, H, d, into)
@@ -471,7 +496,7 @@ def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chu
 
     def log_shares(blk, ki, pK, new_pK, pC=None, new_pC=None):
         a, n = float(pK.float().mean()), float(new_pK.float().mean())
-        msg = (f"[{WHO}] balance x{b:g} ({'whole pie' if whole else 'context slice'}), block {blk}, first step: "
+        msg = (f"[{who}] balance x{b:g} ({'whole pie' if whole else 'context slice'}), block {blk}, first step: "
                f"keystone gets {a * 100:.1f}% -> {n * 100:.1f}% of the attention ({n / max(a, 1e-9):.1f}x)")
         if pC is not None:
             msg += f", carried frames {float(pC.mean()) * 100:.1f}% -> {float(new_pC.mean()) * 100:.1f}%"
@@ -554,7 +579,7 @@ def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chu
             if transformer_options is None:
                 transformer_options = {}
             topts = transformer_options if isinstance(transformer_options, dict) else {}
-            state = topts.get(KEY)
+            state = topts.get(patch_key)
             if not state or not state.get("on", True) or state.get("key") is None:
                 return prev(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
             xt = x[0] if isinstance(x, list) else x
@@ -607,16 +632,11 @@ def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chu
                     out[:, a * hd:b * hd] = o.squeeze(0)
 
             _by_head_groups(run, put, [self.heads // n + (1 if i < self.heads % n else 0) for i in range(n)],
-                                heads=self.heads)
+                            heads=self.heads, who=who)
             del q, k, v
             return self.out_proj(out)
         return forward
 
-    diffusion_model = m.get_model_object("diffusion_model")
-    h3_blocks = getattr(diffusion_model, "blocks", None)
-    if not h3_blocks or not hasattr(h3_blocks[0], "attn") or not hasattr(h3_blocks[0].attn, "qkv_proj"):
-        print(f"[{WHO}] model doesn't look like MiniMax H3 - keystone attention not added")
-        return m
     others = set()
     for i in chosen:
         if i >= len(h3_blocks):
@@ -631,8 +651,6 @@ def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chu
             prev = types.MethodType(type(attn).forward, attn)
         m.add_object_patch(key_name, types.MethodType(make_forward(prev, i, stock), attn))
     if others:
-        print(f"[{WHO}] sits on top of the attention patch already on those blocks ({', '.join(sorted(others))}); "
+        print(f"[{who}] sits on top of the attention patch already on those blocks ({', '.join(sorted(others))}); "
               f"it takes over only where the balance applies")
     return m
-
-

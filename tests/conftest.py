@@ -50,13 +50,12 @@ def out_dirs(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _fresh_attention_state():
-    """The keystone attention modules remember which attention kernels work; start each test from scratch."""
-    for name in ("keystone_attention", "hybrid_keystone_attention"):
-        mod = sys.modules.get(f"{_harness.PKG}.{name}")
-        if mod is not None:
-            for k in mod._WORKS:
-                mod._WORKS[k] = None
-            mod._HAS_FLASH.clear()
+    """The balanced-attention engine remembers which attention kernels work; start each test from scratch."""
+    mod = sys.modules.get(f"{_harness.PKG}.geiru_balanced_attention")
+    if mod is not None:
+        for k in mod._WORKS:
+            mod._WORKS[k] = None
+        mod._HAS_FLASH.clear()
     yield
 
 

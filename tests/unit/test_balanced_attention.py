@@ -1,5 +1,5 @@
-"""The balanced attention of Geiru Keystone Attention and Hybrid Windows' keystone attention, checked against a
-brute-force softmax.
+"""The balanced attention (geiru_balanced_attention), as Geiru Keystone Attention and Hybrid Windows' keystone
+attention put it on a model, checked against a brute-force softmax.
 
 Reference: the q / k / v the block's stock forward makes (captured from it, so a change upstream in how H3 builds
 q / k / v (norms, rope) shows up here as a mismatch), then
@@ -21,8 +21,9 @@ from torch import nn
 
 from _harness import REAL_COMFY, load, make_patcher
 
+ba = load("geiru_balanced_attention")
 ka = load("keystone_attention")
-hka = load("hybrid_keystone_attention")
+hw = load("clown_hybrid_windows")
 
 import comfy.ldm.minimax.model as h3  # noqa: E402
 import comfy.patcher_extension as pe  # noqa: E402
@@ -34,7 +35,22 @@ SEQ = VIDEO0 + LT * (LH // 2) * (LW // 2)
 K_ROWS = list(range(VIDEO0, VIDEO0 + 4))          # video latent 0
 C_ROWS = list(range(VIDEO0 + 4, VIDEO0 + 8))      # video latent 1
 FORWARD = "diffusion_model.blocks.0.attn.forward"
-MODULES = {"keystone_attention": ka, "hybrid_keystone_attention": hka}
+
+
+class _Caller:
+    """One of the engine's two users. Each has its own patch key; everything else is the one engine."""
+    def __init__(self, key):
+        self.KEY = key
+
+
+NODE = _Caller(ka.KEY)            # Geiru Keystone Attention
+HYBRID = _Caller(hw.KA_KEY)       # Hybrid Windows' keystone_attention
+MODULES = {"keystone_attention": NODE, "hybrid": HYBRID}
+
+
+def hybrid_patch(m, balance, anchors_fn, whole=False, head_chunks=0):
+    return ba.add_keystone_attention(m, balance, [0], anchors_fn, whole=whole, head_chunks=head_chunks,
+                                     patch_key=hw.KA_KEY, who=hw.KA_WHO)
 
 
 # ---------------------------------------------------------------- building blocks
@@ -82,13 +98,12 @@ def denoise_mask():
 
 def patch(mod, model, balance=20.0, whole=False, head_chunks=0):
     """The module's patch on block 0 -> the patched model."""
-    if mod is ka:
+    if mod is NODE:
         latent = {"clown_keyframe_slots": [0]}
         take = "whole pie" if whole else "context slice"
         return ka.GeiruKeystoneAttention().patch(model, latent, balance, "custom blocks", "0", True, take,
                                                  head_chunks)[0]
-    return hka.add_keystone_attention(model.clone(), balance, [0], lambda lt: [0], whole=whole,
-                                      head_chunks=head_chunks)
+    return hybrid_patch(model.clone(), balance, lambda lt: [0], whole=whole, head_chunks=head_chunks)
 
 
 def call_options(mod, m, mask=None, layout=True):
@@ -185,28 +200,28 @@ def setup_route(route, mod, model, monkeypatch):
     attn = model.diffusion_model.blocks[0].attn
     m = make_patcher(model)
     if route == "old way":
-        for k in mod._WORKS:
-            mod._WORKS[k] = False
+        for k in ba._WORKS:
+            ba._WORKS[k] = False
     elif route in ("torch", "torch fails on CPU"):
         m.add_object_patch(FORWARD, types.MethodType(non_comfy_forward("other_attention"), attn))
         if route == "torch":
-            monkeypatch.setattr(mod, "_torch_lse", ref_lse)
+            monkeypatch.setattr(ba, "_torch_lse", ref_lse)
     elif route == "flash":
-        real = mod.comfy_attention.optimized_attention
+        real = ba.comfy_attention.optimized_attention
 
         def attention_pytorch(*args, **kwargs):
             return real(*args, **kwargs)
 
-        monkeypatch.setattr(mod.comfy_attention, "optimized_attention", attention_pytorch)
-        monkeypatch.setattr(mod, "_flash_lse", ref_lse)
-        monkeypatch.setattr(mod, "_has_flash", lambda q: True)
-        monkeypatch.setattr(mod, "_torch_lse", ref_lse)
+        monkeypatch.setattr(ba.comfy_attention, "optimized_attention", attention_pytorch)
+        monkeypatch.setattr(ba, "_flash_lse", ref_lse)
+        monkeypatch.setattr(ba, "_has_flash", lambda q: True)
+        monkeypatch.setattr(ba, "_torch_lse", ref_lse)
     elif route.startswith("sage"):
         monkeypatch.setitem(sys.modules, "sageattention", fake_sage())
-        monkeypatch.setattr(mod, "_torch_lse", ref_lse)          # Sage's two small passes use PyTorch's kernel
+        monkeypatch.setattr(ba, "_torch_lse", ref_lse)          # Sage's two small passes use PyTorch's kernel
         m.add_object_patch(FORWARD, types.MethodType(non_comfy_forward("sage_attention_forward"), attn))
         if route == "sage without lse":
-            mod._WORKS["sage"] = False
+            ba._WORKS["sage"] = False
     return m
 
 
@@ -224,11 +239,11 @@ def test_balanced_attention_matches_reference(mod, route, whole, monkeypatch):
     assert torch.allclose(got, want, atol=2e-5, rtol=1e-4), (got - want).abs().max()
     assert (got - stock(attn, x)).abs().max() > 1e-3            # the balance did change something
     if route == "torch fails on CPU":
-        assert mod._WORKS["torch"] is False                     # switched off, the old way took over
+        assert ba._WORKS["torch"] is False                     # switched off, the old way took over
     if route == "flash" and not whole:
-        assert mod._WORKS["flash"] is True
+        assert ba._WORKS["flash"] is True
     if route == "sage" and not whole:
-        assert mod._WORKS["sage"] is True
+        assert ba._WORKS["sage"] is True
 
 
 @pytest.mark.parametrize("balance", [0.25, 3.0, 1000.0])
@@ -237,8 +252,8 @@ def test_balance_values(balance, whole, monkeypatch):
     attn = make_attention(seed=3)
     x = tokens(4)
     want = reference(attn, x, balance, whole, monkeypatch=monkeypatch)
-    m2 = patch(ka, make_patcher(make_model(attn)), balance, whole)
-    assert torch.allclose(run_block(m2, x, call_options(ka, m2)), want, atol=2e-5, rtol=1e-4)
+    m2 = patch(NODE, make_patcher(make_model(attn)), balance, whole)
+    assert torch.allclose(run_block(m2, x, call_options(NODE, m2)), want, atol=2e-5, rtol=1e-4)
 
 
 @pytest.mark.real_comfy
@@ -349,14 +364,14 @@ def test_wrapper_finds_keystone_and_context_rows(mod):
 
 
 def test_wrapper_without_mask():
-    m2 = patch(ka, make_patcher(make_model(make_attention())), 20.0, False)
-    wrapper = m2.get_wrappers(pe.WrappersMP.DIFFUSION_MODEL, ka.KEY)[0]
+    m2 = patch(NODE, make_patcher(make_model(make_attention())), 20.0, False)
+    wrapper = m2.get_wrappers(pe.WrappersMP.DIFFUSION_MODEL, NODE.KEY)[0]
     topts = {}
     wrapper(lambda *a, **k: None, torch.zeros(1, 24, LT, LH, LW), torch.zeros(1), None, topts)
-    assert topts[ka.KEY]["key"] is None
+    assert topts[NODE.KEY]["key"] is None
 
 
-@pytest.mark.parametrize("mod", [ka, hka], ids=["keystone_attention", "hybrid"])
+@pytest.mark.parametrize("mod", list(MODULES.values()), ids=list(MODULES))
 def test_wrapper_without_transformer_options_keeps_no_state(mod):
     """B10: called without transformer_options, the wrapper wrote its state into a shared default dict."""
     m2 = patch(mod, make_patcher(make_model(make_attention())), 20.0, False)
@@ -382,17 +397,17 @@ def test_capstone_from_the_back():
                                            True)[0]
     mask = torch.ones(1, 1, LT - 1, LH, LW)
     mask[:, :, 1] = 0                                             # carried context at latent 1
-    st = call_options(ka, m2, mask=mask)[ka.KEY]
+    st = call_options(NODE, m2, mask=mask)[NODE.KEY]
     assert torch.nonzero(st["key"]).flatten().tolist() == [12, 13, 14, 15]
     assert torch.nonzero(st["ctx"]).flatten().tolist() == [4, 5, 6, 7]
 
 
 def test_hybrid_anchors_off_for_the_call():
     m = make_patcher(make_model(make_attention()))
-    m2 = hka.add_keystone_attention(m.clone(), 20.0, [0], lambda lt: None)
-    assert call_options(hka, m2)[hka.KEY]["key"] is None
-    m3 = hka.add_keystone_attention(m.clone(), 20.0, [0], lambda lt: [] if lt is None else [-LT])
-    assert torch.nonzero(call_options(hka, m3)[hka.KEY]["key"]).flatten().tolist() == [0, 1, 2, 3]
+    m2 = hybrid_patch(m.clone(), 20.0, lambda lt: None)
+    assert call_options(HYBRID, m2)[HYBRID.KEY]["key"] is None
+    m3 = hybrid_patch(m.clone(), 20.0, lambda lt: [] if lt is None else [-LT])
+    assert torch.nonzero(call_options(HYBRID, m3)[HYBRID.KEY]["key"]).flatten().tolist() == [0, 1, 2, 3]
 
 
 @pytest.mark.parametrize("kw, latent", [
@@ -414,8 +429,9 @@ def test_node_on_a_model_that_is_not_h3():
     m.model.diffusion_model = nn.Module()
     assert ka.GeiruKeystoneAttention().patch(m, {"clown_keyframe_slots": [0]}, 20.0, "custom blocks", "0",
                                              True)[0] is m
-    out = hka.add_keystone_attention(m.clone(), 20.0, [0], lambda lt: [0])
-    assert FORWARD not in out.object_patches
+    m2 = m.clone()
+    assert hybrid_patch(m2, 20.0, lambda lt: [0]) is None        # nothing added to the model
+    assert FORWARD not in m2.object_patches and not m2.get_wrappers(pe.WrappersMP.DIFFUSION_MODEL, HYBRID.KEY)
 
 
 def test_lighting_blocks_beyond_the_model_are_skipped():
@@ -428,21 +444,21 @@ def test_sits_on_top_of_another_patch(capsys):
     attn = make_attention()
     m = make_patcher(make_model(attn))
     m.add_object_patch(FORWARD, types.MethodType(non_comfy_forward("my_patch"), attn))
-    m2 = patch(ka, m, 20.0, False)
+    m2 = patch(NODE, m, 20.0, False)
     assert "my_patch" in capsys.readouterr().out
     x = tokens()
     assert torch.allclose(run_block(m2, x, {}), stock(attn, x))    # off-calls go to the earlier patch
 
 
 def test_keep_dense_wraps_block_replacements():
-    m2 = patch(ka, make_patcher(make_model(make_attention())), 20.0, False)
+    m2 = patch(NODE, make_patcher(make_model(make_attention())), 20.0, False)
     seen = {}
 
     def replacement(args, extra):
         return extra["original_block"](args)
 
     topts = {"patches_replace": {"dit": {("double_block", 0): replacement, ("double_block", 5): replacement}}}
-    wrapper = m2.get_wrappers(pe.WrappersMP.DIFFUSION_MODEL, ka.KEY)[0]
+    wrapper = m2.get_wrappers(pe.WrappersMP.DIFFUSION_MODEL, NODE.KEY)[0]
     wrapper(lambda *a, **k: None, torch.zeros(1, 24, LT, LH, LW), torch.zeros(1), None, topts,
             denoise_mask=denoise_mask())
     dit = topts["patches_replace"]["dit"]
@@ -460,8 +476,8 @@ def test_keep_dense_wraps_block_replacements():
 
 # ---------------------------------------------------------------- small helpers
 
-@pytest.mark.parametrize("mod", list(MODULES.values()), ids=list(MODULES))
-def test_try_switches_a_way_off_only_before_it_has_worked(mod):
+def test_try_switches_a_way_off_only_before_it_has_worked():
+    mod = ba
     assert mod._try("torch", "x", lambda: 1 / 0) is None and mod._WORKS["torch"] is False
     assert mod._try("torch", "x", lambda: 5) is None                 # stays off
     assert mod._try("own", "x", lambda: 5) == 5 and mod._WORKS["own"] is True
@@ -472,8 +488,8 @@ def test_try_switches_a_way_off_only_before_it_has_worked(mod):
     assert mod._WORKS["mask"] is None                                # out of memory says nothing about the way
 
 
-@pytest.mark.parametrize("mod", list(MODULES.values()), ids=list(MODULES))
-def test_by_head_groups(mod, caplog):
+def test_by_head_groups(caplog):
+    mod = ba
     done = []
     mod._by_head_groups(lambda a, b: (a, b), lambda a, b, o: done.append(o), [2, 1, 1])
     assert done == [(0, 2), (2, 3), (3, 4)]
@@ -486,8 +502,8 @@ def test_by_head_groups(mod, caplog):
     assert "Raise head_chunks (try 4)" in caplog.text
 
 
-@pytest.mark.parametrize("mod", list(MODULES.values()), ids=list(MODULES))
-def test_flat(mod):
+def test_flat():
+    mod = ba
     out = torch.randn(1, 3, 10, 4)
     want = out.transpose(1, 2).reshape(1, 10, 12)
     assert torch.equal(mod._flat(out), want)
@@ -495,8 +511,8 @@ def test_flat(mod):
     assert mod._flat(out, into) is None and torch.equal(into, want[0])
 
 
-@pytest.mark.parametrize("mod", list(MODULES.values()), ids=list(MODULES))
-def test_streamed_block_detection(mod):
+def test_streamed_block_detection():
+    mod = ba
     def plain(args, extra):
         return None
     assert not mod._skips_attention(plain)
