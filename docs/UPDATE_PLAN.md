@@ -248,6 +248,26 @@ Order: P1, P2 (a, b, then c), P3, P4, P5, P6, then measure P7.
 ### Phase 3: Refactors that keep the output identical → 1.2.x
 Order: R1, then R2 as a separate step, then R3, R4, R6, R7.
 - **Check:** identical output on a GPU for Keystone Attention with each route (Sage, PyTorch flash/efficient, "own", MAINodes Streamed Blocks, Model Sparse Attention), and for Hybrid Windows with `keystone_attention` on.
+- **Status:** done in 1.2.1 (see `CHANGELOG.md`): R1, R2, R3, R4, R6 and R7. R5 and R8 were done in Phase 0.
+
+  GPU A/B on the same RTX 5060 Ti and settings as Phase 2, comparing 1.2.0 with 1.2.1. All 14 latents were bit-identical. By route:
+
+  | Route | How it was run | Latents |
+  |---|---|---|
+  | PyTorch flash, one pass | `--use-pytorch-cross-attention`: 3-shot chain | 3 |
+  | Bias on the keystone (whole pie) | PyTorch, split and Sage attention | 3 |
+  | The copy, flash | A stand-in patch on every block's attention, marked as going through ComfyUI's attention (like Kijai's low VRAM) | 1 |
+  | The copy, PyTorch memory-efficient | A stand-in patch that doesn't go through ComfyUI's attention | 1 |
+  | "own" | `--use-split-cross-attention`: 2-shot chain | 2 |
+  | Sage, falling back to "own" | `--use-sage-attention` with SageAttention 1.0.6: 2-shot chain | 2 |
+  | Model Sparse Attention | Sparse only on Keystone Attention's blocks (all others in `dense_blocks`): the keep-dense path, with the sparse override on the hook | 1 |
+  | Hybrid Windows, `keystone_attention` on | PyTorch, 3 windows | 1 |
+
+  - **Model Sparse Attention on every block isn't deterministic.** Two renders of 1.2.0 with the same seed differed (max abs diff 1.1 to 2.4, as much as 1.2.0 vs 1.2.1), so that setup was checked with sparse attention only where Keystone Attention keeps it dense.
+  - **Not covered on a GPU:**
+    - Sage with the log-sum-exp. SageAttention 2 isn't on PyPI, and building it needs a CUDA toolkit the test machine didn't have. The unit tests cover this route with a stand-in `sageattn`.
+    - MAINodes' H3 Streamed Blocks and Kijai's patches. Third-party packs weren't installed on the rented machine.
+    - R2 changed one Streamed Blocks path: in its approximate modes, a balanced block now runs H3's own attention forward (as on stock blocks, checked above) instead of the copy. The streamed-chunk override path is unchanged.
 
 ### Phase 4: Features → 1.3.0
 Small ones first (F1, F3, F5, F6, F7), then F2 and F4, then F8 if wanted.
