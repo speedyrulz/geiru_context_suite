@@ -19,6 +19,8 @@ noise the model doesn't change) until swap_step, then locked in. So the shot dec
 
 Wire it after Geiru Context (and Geiru Anchoring), right before the sampler.
 """
+import logging
+
 import torch
 
 import comfy.patcher_extension
@@ -56,9 +58,9 @@ def _restore_wrapper(originals, who):
             parts[0] = v
             out = comfy.utils.pack_latents(parts)[0] if multi else parts[0]
             for note in notes:
-                print(note)
+                logging.info(note)
         except Exception as e:  # never lose a finished render over this
-            print(f"[{who}] couldn't restore the original latent ({e}); output left as sampled")
+            logging.warning(f"[{who}] couldn't restore the original latent ({e}); output left as sampled")
         return out
     wrapper._geiru_layers = layers
     return wrapper
@@ -92,7 +94,7 @@ def _tack_wrapper(lat, start, prev, who):
         v = parts[0]
         if v.ndim != 5 or lat.shape[1] != v.shape[1] or lat.shape[3:] != v.shape[3:]:
             if not warned["shape"]:
-                print(f"[{who}] back latent {tuple(lat.shape)} doesn't match the shot {tuple(v.shape)} - skipped")
+                logging.warning(f"[{who}] back latent {tuple(lat.shape)} doesn't match the shot {tuple(v.shape)} - skipped")
                 warned["shape"] = True
             return run(x, c)
         n = v.shape[2]
@@ -178,19 +180,16 @@ def _load_source(folder, clip, who):
         from .geiru_latent_io import GeiruLoadLatent as cls
     key = _source_key(cls, folder, clip)
     if key is not None and _SOURCE.get("key") == key:
-        print(f"[{who}] source clip {clip} from {folder} (unchanged since it was loaded)")
+        logging.info(f"[{who}] source clip {clip} from {folder} (unchanged since it was loaded)")
         return dict(_SOURCE["latent"])
     inst = cls()
     out = getattr(inst, getattr(cls, "FUNCTION", "load"))(latent_path=folder, clip_index=int(clip))[0]
-    print(f"[{who}] source clip {clip} loaded from {folder}")
+    logging.info(f"[{who}] source clip {clip} loaded from {folder}")
     _SOURCE.clear()
     if key is not None and isinstance(out, dict):
         _SOURCE.update(key=key, latent=dict(out))
     return out
 
-
-def _frames_before(n_latents):
-    return _frames_of(n_latents)
 
 CATEGORY = "Geiru Context Suite"
 PLACEMENTS = ["keystone front", "keystone front + back", "capstone front + back", "keystone front + capstone back"]
@@ -257,20 +256,20 @@ class H3ClownKeyframe:
               placement="keystone front", model=None, source_clip=1, latent_folder="", **_old):
         who = "Geiru Keystone"
         if not bool(enabled):
-            print(f"[{who}] off - latent passed through")
+            logging.info(f"[{who}] off - latent passed through")
             return (latent, model)
         if _protection_off(latent):
-            print(f"[{who}] degradation protection is off on Geiru Context - latent passed through")
+            logging.info(f"[{who}] degradation protection is off on Geiru Context - latent passed through")
             return (latent, model)
         src_n = int(source_clip)
         if shot_number is not None and int(shot_number) <= src_n:
-            print(f"[{who}] shot {shot_number} is the source clip (clip {src_n}) or earlier - nothing to graft yet, "
+            logging.info(f"[{who}] shot {shot_number} is the source clip (clip {src_n}) or earlier - nothing to graft yet, "
                   "latent passed through")
             return (latent, model)
         if str(latent_folder or "").strip():
             keyframe = _load_source(str(latent_folder).strip(), src_n, who)
         if not _has_samples(keyframe):
-            print(f"[{who}] no source clip latent - latent passed through")
+            logging.info(f"[{who}] no source clip latent - latent passed through")
             return (latent, model)
         samples = latent["samples"]
         packed = NestedTensor is not None and isinstance(samples, NestedTensor)
@@ -304,7 +303,7 @@ class H3ClownKeyframe:
             back_src = None
         if back_src is not None and latent.get("geiru_anchored"):
             back_src = None
-            print(f"[{who}] Geiru Anchoring holds the end of this shot - nothing tacked onto the back (front still used)")
+            logging.info(f"[{who}] Geiru Anchoring holds the end of this shot - nothing tacked onto the back (front still used)")
         slots = [(0, front_src)]
         back_lat = src[:, :, back_src:back_src + 1].clone() if back_src is not None else None
         for dst, s_i in slots:
@@ -317,7 +316,7 @@ class H3ClownKeyframe:
             vmask[:, :, dst:dst + 1] = 0.0                    # locked
         masks[vi] = vmask
         name = lambda i: "keystone" if i == key_src else "capstone"
-        note = ", ".join(f"{name(s_i)} (clip {src_n} latent {s_i}) -> latent {dst} = frame {_frames_before(dst)}" for dst, s_i in slots)
+        note = ", ".join(f"{name(s_i)} (clip {src_n} latent {s_i}) -> latent {dst} = frame {_frames_of(dst)}" for dst, s_i in slots)
         if back_lat is not None:
             note += f", {name(back_src)} (clip {src_n} latent {back_src}) tacked onto the back"
         out = _pack(latent, parts, masks, packed, who)
@@ -328,13 +327,13 @@ class H3ClownKeyframe:
             originals = dict(latent.get("clown_keyframe_originals") or {})   # keep what Context Noise stored
             originals[0] = original_0
             out["clown_keyframe_originals"] = originals                    # always put back after sampling
-        print(f"[{who}] shot {shot_number}: {placement}: {note}")
+        logging.info(f"[{who}] shot {shot_number}: {placement}: {note}")
         if held_0 and model is None:
-            print(f"[{who}] plug the model through Keystone or Late Lock to put the real latent 0 back after sampling")
+            logging.warning(f"[{who}] plug the model through Keystone or Late Lock to put the real latent 0 back after sampling")
         m = model
         if back_lat is not None:
             if model is None:
-                print(f"[{who}] the back needs the model plugged through Keystone or Geiru Late Lock")
+                logging.warning(f"[{who}] the back needs the model plugged through Keystone or Geiru Late Lock")
             else:
                 m = _set_tack(m, back_lat, 0, who)
         return (out, _add_restore(m, out, who))
@@ -373,7 +372,7 @@ class H3ClownLateLock:
 
     def patch(self, model, latent, swap_step=4, slots=LOCK_SLOTS[0]):
         if _protection_off(latent):
-            print("[Geiru Late Lock] degradation protection is off on Geiru Context - model passed through")
+            logging.info("[Geiru Late Lock] degradation protection is off on Geiru Context - model passed through")
             return (_add_restore(model, latent, "Geiru Late Lock"), latent)
         slots = _OLD_SLOTS.get(slots, slots)
         who = "Geiru Late Lock"
@@ -389,11 +388,11 @@ class H3ClownLateLock:
         back_lat = latent.get("clown_keyframe_back", None) if want_back else None
         step = int(swap_step)
         if not idx and back_lat is None:
-            print(f"[{who}] nothing set up for the {slots} on this shot (e.g. the first shot) - model passed through")
+            logging.info(f"[{who}] nothing set up for the {slots} on this shot (e.g. the first shot) - model passed through")
             return (_add_restore(model, latent, who), latent)
         if back_lat is not None:
             model = _set_tack(model, back_lat, step, who)
-            print(f"[{who}] capstone tacked onto the back from step {step + 1}")
+            logging.info(f"[{who}] capstone tacked onto the back from step {step + 1}")
         if not idx:
             return (_add_restore(model, latent, who), latent)
         n_video = C * T * H * W
@@ -423,8 +422,8 @@ class H3ClownLateLock:
         m.model_options["denoise_mask_function"] = fn
         m = _add_restore(m, latent, who)
         if latent.get("noise_mask") is None:
-            print(f"[{who}] warning: the latent has no noise mask, so nothing can be locked")
-        print(f"[{who}] keystone slot held empty for steps 1-{step}, locked from step {step + 1}")
+            logging.warning(f"[{who}] the latent has no noise mask, so nothing can be locked")
+        logging.info(f"[{who}] keystone slot held empty for steps 1-{step}, locked from step {step + 1}")
         return (m, latent)
 
 

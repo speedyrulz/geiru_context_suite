@@ -44,12 +44,14 @@ import comfy.patcher_extension
 import comfy.utils
 
 from .nodes import _split
-from .hybrid_keystone_attention import add_keystone_attention, parse_blocks, _ranges, LIGHTING_BLOCKS, BLOCK_MODES as KA_BLOCK_MODES
+from .geiru_balanced_attention import add_keystone_attention, parse_blocks, _ranges, LIGHTING_BLOCKS, BLOCK_MODES as KA_BLOCK_MODES
 
 KA_TAKE_FROM = ["context slice", "whole pie"]
 
 CATEGORY = "Geiru Context Suite"
 WHO = "Geiru Hybrid Windows"
+KA_WHO = "Geiru Hybrid Windows: keystone attention"
+KA_KEY = "geiru_hybrid_keystone_attention"  # its own key, so Geiru Keystone Attention can sit on the same model
 PROGRESS_DIR = "geiru_hybrid_progress"     # in ComfyUI's output folder
 PROGRESS_RUN = "crash_protection"          # in it: progress.pt, plus one file per window with only the latents it made
 LEGACY_FILE = "crash_protection.pt"        # 1.1.x saved the whole video after every window in this one file
@@ -1202,13 +1204,13 @@ class H3ClownHybridWindows:
         handler.crash_protection = bool(crash_protection)
         m = model.clone()
         m.model_options["context_handler"] = handler
-        ka_blocks = parse_blocks(LIGHTING_BLOCKS if block_mode == "lighting blocks" else blocks)
+        ka_blocks = parse_blocks(LIGHTING_BLOCKS if block_mode == "lighting blocks" else blocks, who=KA_WHO)
         ka_on = bool(keystone_attention) and bool(keystone_swap) and abs(float(balance) - 1.0) > 1e-6 and bool(ka_blocks)
         ka_whole = str(take_from).strip().lower().startswith("whole")
         handler.ka_settings = {"keystone_attention": ka_on, "balance": float(balance), "blocks": _ranges(ka_blocks),
                                "take_from": "whole pie" if ka_whole else "context slice"}
         if keystone_attention and not keystone_swap:
-            print(f"[{WHO}] keystone_attention needs keystone_swap on - left off")
+            logging.warning(f"[{WHO}] keystone_attention needs keystone_swap on - left off")
         if ka_on:
             def anchors(lt, _h=handler):
                 if _h.only_window is None or not _h.ka_slot:
@@ -1219,8 +1221,9 @@ class H3ClownHybridWindows:
                 if _h.capstone is not None and lt == _h.ka_len + 1:
                     out.append(lt - 1)               # window 1's capstone, tacked on the back (locked)
                 return out
-            m = add_keystone_attention(m, float(balance), ka_blocks, anchors, whole=ka_whole,
-                                       head_chunks=int(head_chunks or 0))
+            # None: not H3, or this ComfyUI doesn't fit; it says why, and m is left without it
+            add_keystone_attention(m, float(balance), ka_blocks, anchors, whole=ka_whole,
+                                   head_chunks=int(head_chunks or 0), patch_key=KA_KEY, who=KA_WHO)
         if handler.back_capstone:
             m.set_model_unet_function_wrapper(_make_capstone_wrapper(handler, m.model_options.get("model_function_wrapper")))
         cw.create_prepare_sampling_wrapper(m)
@@ -1228,7 +1231,7 @@ class H3ClownHybridWindows:
                                _clown_sampler_sample)
         m.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, "ClownHybridWindows_outer_sample",
                                _clown_outer_sample)
-        print(f"[{WHO}] window {length} latents, overlap {overlap}: steps 1-{switch_step} window by window, then blended"
+        logging.info(f"[{WHO}] window {length} latents, overlap {overlap}: steps 1-{switch_step} window by window, then blended"
               + (", finished handoff" if finished_handoff else "") + ((", keystone" + (f" from step {int(keystone_step) + 1}" if int(keystone_step) > 0 else ""))
                                                    if keystone_swap else "")
               + (f", capstone from step {int(capstone_step) + 1}" if back_capstone else "")

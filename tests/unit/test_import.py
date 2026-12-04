@@ -31,15 +31,29 @@ def test_module_imports_with_node_mappings(name):
     mod = load(name)
     assert set(mod.NODE_CLASS_MAPPINGS) == set(mod.NODE_DISPLAY_NAME_MAPPINGS)
     for cls in mod.NODE_CLASS_MAPPINGS.values():
+        assert cls.CATEGORY == "Geiru Context Suite"
         types = cls.INPUT_TYPES()
         assert "required" in types
         assert len(cls.RETURN_TYPES) == len(getattr(cls, "RETURN_NAMES", cls.RETURN_TYPES))
         assert callable(getattr(cls, cls.FUNCTION))
 
 
+def test_the_pack_logs_instead_of_printing():
+    """R7: console lines go through logging (with a [Geiru ...] prefix, checked on every test's lines in conftest),
+    so they can be filtered. No print() left in the pack's modules."""
+    import re
+    for path in sorted(REPO.glob("*.py")):          # the pack's modules (tools/ are command-line scripts)
+        src = path.read_text(encoding="utf-8")
+        assert not re.search(r"(?<![\w.])print\(", src), f"{path.name} still prints"
+
+
 def test_helper_module_imports():
-    mod = load("hybrid_keystone_attention")
+    mod = load("geiru_balanced_attention")
     assert callable(mod.add_keystone_attention)
+    # one engine: the node and Hybrid Windows both use it, each with its own key
+    assert load("keystone_attention").add_keystone_attention is mod.add_keystone_attention
+    assert load("clown_hybrid_windows").add_keystone_attention is mod.add_keystone_attention
+    assert load("keystone_attention").KEY != load("clown_hybrid_windows").KA_KEY
 
 
 def test_package_init_exports_every_node():

@@ -157,11 +157,18 @@ Both cost a few hundred MB of GPU memory traffic per call on long videos. The mo
 ## 3. Robustness and code health
 
 - **R1: two copies of the balanced-attention engine.** `keystone_attention.py` and `hybrid_keystone_attention.py` share about 600 lines. Each has its own `_WORKS` fallback table, so a fix in one is easily missed in the other. Merge them into one `geiru_balanced_attention.py` exposing `add_keystone_attention(m, balance, blocks, anchors_fn, whole, head_chunks, key, who)`. The Keystone Attention node then passes an `anchors_fn` built from the latent's keystone slots.
+  - **Done (1.2.1)** as planned. The key parameter is `patch_key` (the wrapper already uses a local `key`).
 - **R2: a hand-copied H3 attention forward.** Both copies re-implement H3's `Attention.forward` (qkv split, fused RMSNorm+RoPE via `comfy.quant_ops.ck`, head layout). Upstream has already changed that forward: it now passes q/k/v as single-owner `AttentionTensorContainer`s so backends can free them early (`ldm/minimax/model.py:203-207`). Raw tensors still work today (`attention.py:244-248`), but the next upstream change could break this or crash mid-sampling.
   - **Fix:** where a block's attention goes through ComfyUI's attention (the stock forward, Kijai's low VRAM forward), install an `optimized_attention_override` that acts only when `transformer_options["block_index"]` (set at `model.py:659`) is a chosen block and the keystone state is on. Keep the forward patch only for forwards that bypass ComfyUI's attention (Kijai's Sage patch).
   - Add an import-time capability check that turns the node into a pass-through with a clear message instead of failing inside the sampler.
+  - **Done (1.2.1).** Two changes to this plan, and how the fallback works:
+    - The override is set per call, by a thin forward on each chosen block that runs H3's own forward with the override added to that call's `transformer_options`. A model-wide override keyed on `block_index` would have to sit under or over Model Sparse Attention's, which it re-installs every step, and under any override another node set.
+    - Kijai's low VRAM forward keeps the copy, like his Sage patch. Its calling convention (a one-item list, its own head chunks) can't be checked from this repo, and changing it wasn't needed for R2.
+    - If H3's attention call doesn't reach the override (another node replaced H3's attention), the call is redone with the copy and a warning is logged once. The capability check runs when the node patches the model: it probes the override with a tiny call and checks the parts the copy uses. A block where neither fits is left without the balance; if none fits, the node passes through with a message.
 - **R3: Context and Anchoring share ~80% of their `_anchor` body** (`nodes.py:312-404` and `466-560`). Factor out one `_hold(latent, src, window, side)` helper.
+  - **Done (1.2.1):** `_hold(who, latent, source, window, ..., at_end)`. Checked against the old code over 48,004 setting combinations: the same latents, masks and console lines.
 - **R4: four separate "stay inside the output folder" checks** (`nodes.py:611-634` ×2, `clown_chain.py:27-34`, `geiru_latent_io.py:50-59`). Keep the correct one (`_under_root`) and use it everywhere.
+  - **Done (1.2.1).** The Shot Counter already used `_under_root` (B9, 1.1.25); Clown Chain's two checks now do too.
 - **R5: Hybrid Windows relies on private context-window internals:** `_build_window_state`, `_apply_freenoise`, `_get_latent_shapes`, the `evaluate_context_windows` signature, `_denoise_mask_values` and `_window_payload`. All are present on master as of 2026-12-02. Guard them with a CI compatibility job (Phase 0).
 - **R6: dead or stale code.**
   - Empty section banners: `nodes.py:226-229, 563-576`.
@@ -169,7 +176,9 @@ Both cost a few hundred MB of GPU memory traffic per call on long videos. The mo
   - The `_frames_before` alias and the unused `F_all` argument of `_drop_fl`.
   - `CATEGORY = "Clown Context Suite"` in `clown_chain.py` (overridden in `__init__.py`).
   - The 🎈 icon means "Geiru Context setting" on Context but "fixed for the whole take" on Hybrid Windows and Director. Pick one meaning.
+  - **Done (1.2.1).** 🎈 keeps "same for the whole take" (the README documents it); Context's frame labels use 🎪. `counterFor` and `stopChains` had already gone with B5. Chain sets its own category and menu name.
 - **R7: logging is mixed** (62 `print` calls, 47 `logging` calls). Move to `logging` with one `[Geiru …]` prefix format so users can filter it.
+  - **Done (1.2.1):** 60 `print` calls moved (42 INFO, 18 WARNING). A test fails on a log line without the prefix, and on a `print` left in the pack.
 - **R8: no tests and no CI** apart from the registry publish.
 
 ## 4. Packaging and repo
@@ -239,6 +248,26 @@ Order: P1, P2 (a, b, then c), P3, P4, P5, P6, then measure P7.
 ### Phase 3: Refactors that keep the output identical → 1.2.x
 Order: R1, then R2 as a separate step, then R3, R4, R6, R7.
 - **Check:** identical output on a GPU for Keystone Attention with each route (Sage, PyTorch flash/efficient, "own", MAINodes Streamed Blocks, Model Sparse Attention), and for Hybrid Windows with `keystone_attention` on.
+- **Status:** done in 1.2.1 (see `CHANGELOG.md`): R1, R2, R3, R4, R6 and R7. R5 and R8 were done in Phase 0.
+
+  GPU A/B on the same RTX 5060 Ti and settings as Phase 2, comparing 1.2.0 with 1.2.1. All 14 latents were bit-identical. By route:
+
+  | Route | How it was run | Latents |
+  |---|---|---|
+  | PyTorch flash, one pass | `--use-pytorch-cross-attention`: 3-shot chain | 3 |
+  | Bias on the keystone (whole pie) | PyTorch, split and Sage attention | 3 |
+  | The copy, flash | A stand-in patch on every block's attention, marked as going through ComfyUI's attention (like Kijai's low VRAM) | 1 |
+  | The copy, PyTorch memory-efficient | A stand-in patch that doesn't go through ComfyUI's attention | 1 |
+  | "own" | `--use-split-cross-attention`: 2-shot chain | 2 |
+  | Sage, falling back to "own" | `--use-sage-attention` with SageAttention 1.0.6: 2-shot chain | 2 |
+  | Model Sparse Attention | Sparse only on Keystone Attention's blocks (all others in `dense_blocks`): the keep-dense path, with the sparse override on the hook | 1 |
+  | Hybrid Windows, `keystone_attention` on | PyTorch, 3 windows | 1 |
+
+  - **Model Sparse Attention on every block isn't deterministic.** Two renders of 1.2.0 with the same seed differed (max abs diff 1.1 to 2.4, as much as 1.2.0 vs 1.2.1), so that setup was checked with sparse attention only where Keystone Attention keeps it dense.
+  - **Not covered on a GPU:**
+    - Sage with the log-sum-exp. SageAttention 2 isn't on PyPI, and building it needs a CUDA toolkit the test machine didn't have. The unit tests cover this route with a stand-in `sageattn`.
+    - MAINodes' H3 Streamed Blocks and Kijai's patches. Third-party packs weren't installed on the rented machine.
+    - R2 changed one Streamed Blocks path: in its approximate modes, a balanced block now runs H3's own attention forward (as on stock blocks, checked above) instead of the copy. The streamed-chunk override path is unchanged.
 
 ### Phase 4: Features → 1.3.0
 Small ones first (F1, F3, F5, F6, F7), then F2 and F4, then F8 if wanted.

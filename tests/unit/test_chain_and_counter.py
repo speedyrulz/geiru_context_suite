@@ -4,7 +4,7 @@ import os
 import pytest
 from aiohttp import web
 
-from _harness import FakeRequest, call, load, route
+from _harness import call, FakeRequest, load, logged, route
 
 chain = load("clown_chain")
 nodes = load("nodes")
@@ -208,13 +208,13 @@ def test_count_saved_latents(out_dirs):
     assert nodes.H3ClownShotCounter.IS_CHANGED(1, "fixed", False, "run/clip") == 4
 
 
-def test_auto_numbered_saves_are_not_counted(out_dirs, capsys):
+def test_auto_numbered_saves_are_not_counted(out_dirs, caplog):
     out, _ = out_dirs
     touch(str(out / "run" / "clip_00004_.safetensors"))
     assert nodes.H3ClownShotCounter._saved_shot("run/clip") == 0
     assert nodes.H3ClownShotCounter._auto_mode_only("run/clip")
     assert counter(1, "fixed", False, "run/clip")["result"][0] == 1
-    assert "only auto-mode saves found" in capsys.readouterr().out
+    assert "only auto-mode saves found" in logged(caplog)
 
 
 def test_counter_route(out_dirs):

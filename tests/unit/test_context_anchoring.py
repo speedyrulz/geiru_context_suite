@@ -6,7 +6,7 @@ as a value (plus an offset per clip), each audio step its own index, so the copi
 import pytest
 import torch
 
-from _harness import av_latent, load, split
+from _harness import av_latent, load, logged, split
 
 nodes = load("nodes")
 
@@ -120,11 +120,11 @@ def test_context_no_previous_passes_through(shots):
     assert out["samples"] is lat["samples"] and out["geiru_held"] is False
 
 
-def test_context_protection_flag(shots, capsys):
+def test_context_protection_flag(shots, caplog):
     lat, prev = shots
     out = ctx(lat, prev, degradation_protection=False)
     assert out["geiru_protection"] is False
-    assert "degradation protection off" in capsys.readouterr().out
+    assert "degradation protection off" in logged(caplog)
 
 
 def test_context_does_not_modify_inputs(shots):
@@ -154,20 +154,20 @@ def test_context_keeps_existing_mask(shots):
     assert vm[:, :, :7].eq(0).all() and vm[:, :, 7:].eq(0.5).all()
 
 
-def test_overlap_messages(capsys):
+def test_overlap_messages(caplog):
     """B13: an overlap shortened to fit a short clip used to be reported as "doesn't start on a block boundary"."""
     lat = av_latent(T, A)
     ctx(lat, av_latent(7, 37, video_offset=PREV, audio_offset=PREV))      # previous clip of 22 frames
-    out = capsys.readouterr().out
+    out = logged(caplog)
     assert "overlap 39 is longer than the clips allow (this shot 243 frames, previous shot 22) - using 22" in out
     assert "block boundary" not in out
     ctx(lat, av_latent(T, A, video_offset=PREV, audio_offset=PREV), head_frames=40)
-    assert "overlap 40 doesn't start on a block boundary - using 39" in capsys.readouterr().out
+    assert "overlap 40 doesn't start on a block boundary - using 39" in logged(caplog)
     ctx(lat, av_latent(T, A, video_offset=PREV, audio_offset=PREV))
-    assert "overlap" not in capsys.readouterr().out
+    assert "overlap" not in logged(caplog)
     anc(av_latent(7, 37), av_latent(T, A, video_offset=PREV, audio_offset=PREV))      # this shot of 22 frames
     assert "overlap 39 is longer than the clips allow (this shot 22 frames, source 243) - using 22" in \
-        capsys.readouterr().out
+        logged(caplog)
 
 
 def test_context_shorter_previous_clip():

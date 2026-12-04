@@ -12,28 +12,29 @@ from _harness import FakeRequest, SERVER, call, load, make_patcher, route
 
 hw = load("clown_hybrid_windows")
 wd = load("window_director")
-hka = load("hybrid_keystone_attention")
-ka = load("keystone_attention")
+ba = load("geiru_balanced_attention")
 
 
 # ---------------------------------------------------------------- blocks
 
-@pytest.mark.parametrize("mod", [ka, hka])
-def test_parse_blocks_and_ranges(mod):
+def test_parse_blocks_and_ranges():
+    mod = ba
     assert mod.parse_blocks(mod.LIGHTING_BLOCKS) == [31, 32, 33, 36, 37, 38, 39, 40, 41, 42, 43, 44, 47]
     assert mod.parse_blocks("31,32,33") == [31, 32, 33]
     assert mod.parse_blocks(" 31 - 33 ,47;5 5") == [5, 31, 32, 33, 47]
     assert mod.parse_blocks("33-31") == [31, 32, 33]
     assert mod.parse_blocks("") == [] and mod.parse_blocks(None) == []
-    with pytest.raises(ValueError, match="can't read 'x'"):
+    with pytest.raises(ValueError, match=r"^\[Geiru Keystone Attention\] can't read 'x'"):
         mod.parse_blocks("1, x")
+    with pytest.raises(ValueError, match=r"^\[Geiru Hybrid Windows: keystone attention\] can't read 'x'"):
+        mod.parse_blocks("1, x", who=hw.KA_WHO)
     assert mod._ranges(mod.parse_blocks(mod.LIGHTING_BLOCKS)) == mod.LIGHTING_BLOCKS
     assert mod._ranges([]) == ""
     assert mod._ranges([4]) == "4"
 
 
-@pytest.mark.parametrize("mod", [ka, hka])
-def test_held_video_latents(mod):
+def test_held_video_latents():
+    mod = ba
     m = torch.ones(1, 1, 4, 2, 2)
     m[:, :, 1] = 0
     m[:, :, 2] = 0.3

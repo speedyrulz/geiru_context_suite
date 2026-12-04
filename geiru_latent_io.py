@@ -15,7 +15,6 @@ try:
 except ImportError:
     _st_load = _st_save = None
 
-_LOG = logging.getLogger("geiru_latent_io")
 CATEGORY = "Geiru Context Suite"
 GEIRU_FRAMES = 17
 LATENT_FOLDERS = ("output", "input")
@@ -48,6 +47,10 @@ def _drop_frames(geiru_drop):
 
 
 def _under_root(root, path, default=""):
+    """Resolve `path` (relative to `root`, or absolute) inside the folder `root`: the real path, or None if it is
+    empty or would land outside. Real paths (so links can't lead out), the platform's case rules, and a separator
+    after the folder name (so ../output_x is outside). The pack's one folder check: Load / Save Latent, Clown Chain
+    and the Shot Counter all use it."""
     root = os.path.realpath(root)
     p = (path or "").strip().strip('"').strip("'") or default
     if not p:
@@ -181,9 +184,7 @@ class GeiruSaveLatent:
         if geiru_drop is not None:
             labels["geiru_drop"] = _drop_frames(geiru_drop)
         _write_safetensors(path, {"video": video, "audio": audio}, labels)
-        _LOG.info("Geiru Save Latent: saved AV latent to %s (video %s, audio %s)",
-                  path, tuple(video.shape), tuple(audio.shape))
-        print("[Geiru Save Latent] saved %s" % path)
+        logging.info("[Geiru Save Latent] saved %s (video %s, audio %s)", path, tuple(video.shape), tuple(audio.shape))
         subfolder = os.path.relpath(os.path.dirname(path), folder_paths.get_output_directory())
         subfolder = "" if subfolder == "." else subfolder.replace(os.sep, "/")
         return {"ui": {"latents": [{"filename": os.path.basename(path),
@@ -257,7 +258,7 @@ class GeiruLoadLatent:
         # (a re-roll) or deleted while the latent is in use, Windows included
         video = data.pop("video").contiguous().clone()
         audio = data.pop("audio").contiguous().clone()
-        print("[Geiru Load Latent] loaded %s" % path)
+        logging.info("[Geiru Load Latent] loaded %s", path)
         if stock_format:
             import comfy.nested_tensor
             return ({"samples": comfy.nested_tensor.NestedTensor((video, audio))}, index, shot)

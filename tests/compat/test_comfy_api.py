@@ -108,11 +108,36 @@ def test_h3_attention_block():
     src = inspect.getsource(h3.Attention.forward)
     for needle in ("qkv_proj", "q_norm", "k_norm", "out_proj", "rms_rope_split_half_", "optimized_attention",
                    "skip_reshape=True", "preferred_attention=self.comfy_attention"):
-        assert needle in src, f"H3 Attention.forward no longer uses {needle}: keystone attention copies this forward"
+        assert needle in src, (f"H3 Attention.forward no longer uses {needle}: keystone attention's copy of this "
+                               "forward (used under other nodes' attention patches) needs updating")
     a = h3.Attention(32, 4, 8, 1e-6, operations=__import__("comfy.ops").ops.disable_weight_init)
     for name in ("heads", "head_dim", "qkv_proj", "q_norm", "k_norm", "out_proj", "comfy_attention"):
         assert hasattr(a, name)
     assert hasattr(a.q_norm, "eps")
+
+
+def test_h3_attention_goes_through_the_override():
+    """On stock blocks keystone attention gets q, k and v from inside ComfyUI's attention override (R2): one call
+    per forward, raw [1, heads, tokens, head_dim] tensors, no mask, skip_reshape, and H3 squeezes the result."""
+    import comfy.ldm.minimax.model as h3
+    import comfy.ops
+    ba = load("geiru_balanced_attention")
+    a = h3.Attention(32, 4, 8, 1e-6, operations=comfy.ops.disable_weight_init)
+    with torch.no_grad():
+        for p in a.parameters():
+            p.fill_(0.1)
+    seen = []
+
+    def override(func, q, k, v, heads, mask=None, **kw):
+        seen.append(([tuple(t.shape) for t in (q, k, v)], all(torch.is_tensor(t) for t in (q, k, v)), heads, mask,
+                     kw.get("skip_reshape"), kw.get("skip_output_reshape", False)))
+        return torch.zeros(1, 29, 32)
+
+    with torch.no_grad():
+        out = a(torch.randn(29, 32), transformer_options={"optimized_attention_override": override})
+    assert seen == [([(1, 4, 29, 8)] * 3, True, 4, None, True, False)]
+    assert out.shape == (29, 32)
+    assert ba._override_reaches(a) and ba._override_fits(a) and ba._copy_fits(a)
 
 
 def test_h3_layout_and_options():

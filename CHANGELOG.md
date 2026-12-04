@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.2.1
+
+Code clean-up with the same output: seeded renders give the same latents as 1.2.0. Saved workflows keep their settings.
+
+### Geiru Keystone Attention and Hybrid Windows' keystone_attention
+- **One engine for both.** They had two copies of the same ~600 lines, each with its own record of which attention kernels work.
+- **H3's own attention forward runs as it is** on blocks no other node has patched. The balance comes in through ComfyUI's attention override, for that one call, so a change in how ComfyUI's H3 builds q, k and v carries over. Before, the pack ran its own copy of that forward.
+- The copy is still used under another node's attention patch (Kijai's Sage or low VRAM patches, for example). It's also the fallback if H3's attention call doesn't reach the override, with a warning in the console.
+- **Checked before sampling.** If neither way fits the installed ComfyUI, the node passes through with a message saying why, instead of failing in the sampler.
+
+### Console
+- Messages go through Python's `logging` instead of `print`, all starting with `[Geiru …]`. Most are INFO, which ComfyUI shows by default. Settings that couldn't be used as given, and parts that were skipped, are WARNINGs.
+- Geiru Context and Geiru Anchoring messages now say `[Geiru Context]` and `[Geiru Anchoring]` (they said "… Experimental"). Chain's say `[Geiru Chain]`.
+- Geiru Save Latent logs one line per save instead of two.
+
+### Smaller changes
+- Geiru Context and Geiru Anchoring share one hold function (they were ~80% the same). Checked against the old code over 48,004 setting combinations: the same latents, masks and messages.
+- Geiru Chain uses the same "stay inside the output folder" check as Load / Save Latent and the Shot Counter. On Windows, a path that differs only in upper/lower case is no longer refused.
+- Geiru Context's frame labels use 🎪, next to Anchoring's 🤡. 🎈 now only marks settings that must stay the same for a whole take (Hybrid Windows, Window Director).
+- Dead code removed.
+
+### Checked on a GPU
+Seeded renders on the same RTX 5060 Ti (16 GB) and H3 Ref2VA int8 model as 1.2.0 (512x288, 8 steps, er_sde), compared with `tools/compare_latents.py`. All 14 latents were bit-identical to 1.2.0's:
+- ComfyUI on PyTorch attention:
+  - A 3-shot chain through Context, Context Noise, Keystone, Late Lock and Keystone Attention (PyTorch's flash kernel).
+  - Keystone Attention taking from the whole pie.
+  - The same shot under two stand-in attention patches: one that goes through ComfyUI's attention, like Kijai's low VRAM patch (the copy, flash kernel), and one that doesn't (the copy, PyTorch's memory-efficient kernel).
+  - Hybrid Windows with `keystone_attention` on.
+- ComfyUI on split attention, and on Sage attention: a 2-shot chain and the whole pie.
+- Model Sparse Attention, with every block but Keystone Attention's in `dense_blocks`. Model Sparse Attention on all blocks gives a different render each time, even with the same version and seed, so it can't be compared bit for bit. Two 1.2.0 renders differed as much as 1.2.0 and 1.2.1 did.
+
+Not checked on a GPU:
+- Sage with the log-sum-exp. The test machine's SageAttention (1.0.6, the newest on PyPI) can't return it, so both versions used the same fallback.
+- MAINodes' H3 Streamed Blocks and Kijai's patches. They weren't installed.
+
 ## 1.2.0
 
 Faster and lighter on disk, with the same output: seeded renders give the same latents as 1.1.25, bit for bit (checked on a GPU, see below). Saved workflows keep their settings.

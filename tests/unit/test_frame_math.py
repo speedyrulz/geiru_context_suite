@@ -4,7 +4,7 @@ import math
 import pytest
 import torch
 
-from _harness import load
+from _harness import load, logged
 
 nodes = load("nodes")
 hybrid = load("clown_hybrid_windows")
@@ -54,12 +54,12 @@ def test_drop_blocks(value, blocks):
     assert nodes._drop_blocks(value) == blocks
 
 
-def test_drop_fl_returns_earlier_then_later(capsys):
-    assert nodes._drop_fl(17, 0, 39, "t") == (0, 1)      # drop_last -> later blocks
-    assert nodes._drop_fl(0, 17, 39, "t") == (1, 0)      # drop_first -> earlier blocks
-    assert capsys.readouterr().out == ""
-    assert nodes._drop_fl(20, 0, 39, "t") == (0, 1)
-    assert "not a multiple of 17" in capsys.readouterr().out
+def test_drop_fl_returns_earlier_then_later(caplog):
+    assert nodes._drop_fl(17, 0, "Geiru test") == (0, 1)      # drop_last -> later blocks
+    assert nodes._drop_fl(0, 17, "Geiru test") == (1, 0)      # drop_first -> earlier blocks
+    assert logged(caplog) == ""
+    assert nodes._drop_fl(20, 0, "Geiru test") == (0, 1)
+    assert "not a multiple of 17" in logged(caplog)
 
 
 @pytest.mark.parametrize("frames, steps", [(0, 0), (3, 5), (17, 28), (22, 37), (39, 65), (204, 340), (243, 405)])
@@ -136,8 +136,8 @@ def test_fit_mask_resizes_pixel_masks():
 def test_pack_keeps_extra_keys_and_nests():
     v, a = torch.zeros(1, 2, 3, 4, 4), torch.zeros(1, 2, 2, 5)
     out = nodes._pack({"samples": None, "noise_mask": None, "batch_index": [0]}, [v, a],
-                      [torch.ones_like(v), torch.ones_like(a)], False, "t")
+                      [torch.ones_like(v), torch.ones_like(a)], False, "Geiru test")
     assert out["batch_index"] == [0]
     assert len(out["samples"].unbind()) == 2 and len(out["noise_mask"].unbind()) == 2
-    single = nodes._pack({}, [v], [torch.ones_like(v)], False, "t")
+    single = nodes._pack({}, [v], [torch.ones_like(v)], False, "Geiru test")
     assert single["samples"] is v

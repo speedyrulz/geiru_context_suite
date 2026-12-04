@@ -16,6 +16,7 @@ the noise mask to 0 on them, so the sampler keeps them exactly.
 Audio runs at 40 Hz against 24 fps video, so F frames = round(F * 40/24) audio steps.
 """
 
+import logging
 import math
 import os
 import re
@@ -135,7 +136,7 @@ def _grid_note(who, frames, label):
     """Warn when a window does not land exactly on the 40 Hz grid."""
     if int(frames) % 3 != 0:
         want = float(frames) * FRAME_RESCALE
-        print(f"[{who}] {label} {frames} frames wants {want:.2f} audio steps, "
+        logging.info(f"[{who}] {label} {frames} frames wants {want:.2f} audio steps, "
               f"using {_audio_steps(frames)} (multiples of 3 land exactly on the 40 Hz grid)")
 
 
@@ -144,7 +145,7 @@ def _overhang_note(who, video, audio, label):
     frames = _frames_of(int(video.shape[2]))
     over = _audio_len(audio) - FRAME_RESCALE * frames
     if not (-0.5 < over < 0.5):
-        print(f"[{who}] {label} audio grid looks wrong: {_audio_len(audio)} steps for {frames} frames. "
+        logging.warning(f"[{who}] {label} audio grid looks wrong: {_audio_len(audio)} steps for {frames} frames. "
               "Holding audio anyway, but check the join.")
     return over
 
@@ -233,13 +234,10 @@ ANCHOR_AUDIO_INPUTS = {
 }
 
 
-# --------------------------------------------------------------------------- repack
+# --------------------------------------------------------------------------- Geiru Context and Geiru Anchoring
 
-
-# --------------------------------------------------------------------------- context (head)
-
-def _drop_fl(drop_last, drop_first, F_all, who):
-    """Whole 17-frame blocks to drop from an F_all-frame window, returned as (earlier, later).
+def _drop_fl(drop_last, drop_first, who):
+    """Whole 17-frame blocks to drop from the held window, returned as (earlier, later).
 
     drop_first  = frames dropped from the BEGINNING  (the earliest frames of the window)
     drop_last = frames dropped from the END (the latest frames of the window)
@@ -247,8 +245,120 @@ def _drop_fl(drop_last, drop_first, F_all, who):
     early, late = _drop_blocks(drop_first), _drop_blocks(drop_last)
     for name, v, k in (("drop_last", drop_last, late), ("drop_first", drop_first, early)):
         if not isinstance(v, bool) and int(v) != BLOCK * k:
-            print(f"[{who}] {name} {v} is not a multiple of 17 - using {BLOCK * k}")
+            logging.warning(f"[{who}] {name} {v} is not a multiple of 17 - using {BLOCK * k}")
     return early, late
+
+
+def _hold(who, latent, source, window, drop_last, drop_first, hold_audio, audio_drop, audio_feather_ticks, at_end):
+    """Hold a source clip's frames and audio in this shot, in matching block positions, masked so the sampler keeps
+    them. Geiru Context: at_end False, the previous shot's last `window` frames at the start of this shot. Geiru
+    Anchoring: at_end True, the source's first `window` frames at the end of this shot.
+    drop_last / drop_first trim the held video in whole blocks. audio_drop trims the held audio on the side away from
+    the join (Context's audio_drop_last, Anchoring's audio_drop_first). -> the new latent, or `latent` itself when
+    nothing is held."""
+    samples = latent["samples"]
+    packed = NestedTensor is not None and isinstance(samples, NestedTensor)
+    parts = _split(samples)
+    vi = max(range(len(parts)), key=lambda i: parts[i].ndim)
+    video = parts[vi]
+    if video.ndim != 5:
+        raise ValueError(f"{who}: expected a 5-D video latent [B, C, T, H, W], got {tuple(video.shape)}.")
+    src_parts = _split(source["samples"])
+    src = _video_first(src_parts)[0]
+    if src.ndim != 5 or src.shape[1] != video.shape[1] or src.shape[3:] != video.shape[3:]:
+        raise ValueError(
+            f"{who}: source latent {tuple(src.shape)} doesn't match this shot {tuple(video.shape)} "
+            "(same model and resolution needed)."
+        )
+    T, Ts = video.shape[2], src.shape[2]
+    Lt, Ls = _frames_of(T), _frames_of(Ts)
+    # the window starts on a block boundary of the clip whose end it covers
+    F_all = min(_aligned_overlap(window, Lt if at_end else Ls), Lt, Ls)
+    if F_all != int(window):
+        if at_end:
+            logging.warning(f"[{who}] {_overlap_note(window, F_all, Lt, Lt, Ls, 'source')}")
+        else:
+            logging.warning(f"[{who}] {_overlap_note(window, F_all, Ls, Lt, Ls)}")
+    kf, kb = _drop_fl(drop_last, drop_first, who)
+    F = F_all - BLOCK * (kf + kb)          # held frames
+    n = _latents_in(F_all) - 5 * (kf + kb)  # held latents
+    if F <= 0 or n <= 0:
+        logging.info(f"[{who}] nothing to hold (overlap {F_all}, drop_last {drop_last}, drop_first {drop_first}) - latent passed through")
+        return latent
+    if at_end:
+        hs = Lt - F_all + BLOCK * kf         # first held frame of this shot
+        sf0 = BLOCK * kf                     # matching source frame
+        d0 = T - _latents_in(F_all) + 5 * kf
+        s0 = 5 * kf
+    else:
+        hs = BLOCK * kf
+        sf0 = Ls - F_all + hs
+        d0 = 5 * kf
+        s0 = 5 * ((Ls - F_all) // BLOCK) + 5 * kf
+    video = video.clone()
+    video[:, :, d0:d0 + n] = src[:, :, s0:s0 + n].to(device=video.device, dtype=video.dtype)
+    parts[vi] = video
+
+    masks = _carry_masks(latent, parts, packed, vi)
+    vmask = masks[vi]
+    vmask = torch.ones_like(video) if vmask.shape != video.shape else vmask.clone()
+    vmask[:, :, d0:d0 + n] = 0.0
+    masks[vi] = vmask
+
+    # ---- audio: the WHOLE window, minus audio_drop on the side away from the join ----
+    held_audio = 0
+    ai = _audio_index(parts)
+    si = _audio_index(src_parts)
+    if hold_audio and ai is not None and si is not None:
+        ta, sa = parts[ai], src_parts[si]
+        if ta.ndim == 3:
+            ta = ta.unsqueeze(0)
+        if sa.ndim == 3:
+            sa = sa.unsqueeze(0)
+        if ta.shape[1:-1] != sa.shape[1:-1]:
+            logging.warning(f"[{who}] audio latent shapes differ ({tuple(sa.shape)} vs {tuple(ta.shape)}) - audio not held")
+        else:
+            drop = max(0, int(audio_drop))
+            want = F_all - drop                         # frames of held audio
+            if want <= 0:
+                if at_end:
+                    logging.info(f"[{who}] audio_drop_first {drop} drops the whole window ({F_all}) - no audio held")
+                else:
+                    logging.info(f"[{who}] audio_drop_last {drop} drops the whole overlap ({F_all}) - no audio held")
+            else:
+                _grid_note(who, want, "audio window")
+                _overhang_note(who, src, sa, "next shot" if at_end else "previous shot")
+                if at_end:                              # ends at this shot's last frame <- source frame F_all
+                    a1 = _audio_len(ta)
+                    src1 = min(_audio_steps(F_all), _audio_len(sa))
+                    at = max(0, min(_audio_steps(F_all) - _audio_steps(drop), a1, src1))
+                    a0, src0 = a1 - at, src1 - at
+                else:                                   # starts at this shot's frame 0 <- the matching source frame
+                    a0 = 0
+                    src0 = _audio_steps(Ls - F_all)
+                    at = min(_audio_steps(want), _audio_len(ta), _audio_len(sa) - src0)
+                if at > 0:
+                    ta = ta.clone()
+                    ta[..., a0:a0 + at] = sa[..., src0:src0 + at].to(device=ta.device, dtype=ta.dtype)
+                    parts[ai] = ta
+                    amask = masks[ai]
+                    amask = torch.ones_like(ta) if amask.shape != ta.shape else amask.clone()
+                    amask[..., a0:a0 + at] = 0.0
+                    _feather(amask, a0, at, audio_feather_ticks, from_end=not at_end)
+                    masks[ai] = amask
+                    held_audio = at
+    elif hold_audio:
+        logging.info(f"[{who}] no audio stream in one of the latents - video only")
+
+    out = _pack(latent, parts, masks, packed, who)
+    extra = (f", audio {held_audio} steps ({held_audio / AUDIO_HZ:.2f}s)"
+             + (f" with a {audio_feather_ticks}-step release" if audio_feather_ticks else "")
+             if held_audio else ", no audio held")
+    whence = "source frames" if at_end else "previous shot's frames"
+    logging.info(f"[{who}] held latents {d0}..{d0 + n - 1} = frames {hs}..{hs + F - 1} "
+          f"<- {whence} {sf0}..{sf0 + F - 1} "
+          f"(drop_last {BLOCK * kb}, drop_first {BLOCK * kf}){extra}")
+    return out
 
 
 DROP_TIP = ("in whole 17-frame blocks (0, 17, 34 ...). Every held frame stays in the same "
@@ -318,102 +428,20 @@ class H3ClownContextExperimental:
         out["geiru_held"] = raw is not latent                     # False on the first shot: read by Geiru Protection LoRA (experimental repo)
         out["geiru_protection"] = bool(degradation_protection)   # read by Keystone / Late Lock / Context Noise
         if not degradation_protection:
-            print("[Geiru Context] degradation protection off - Keystone, Late Lock and Context Noise will pass through")
+            logging.info("[Geiru Context] degradation protection off - Keystone, Late Lock and Context Noise will pass through")
         return (out,)
 
     def _anchor(self, latent, head_frames, drop_last=17, drop_first=0, hold_audio=True, first_shot=1,
                audio_drop_last=0, audio_feather_ticks=0, shot_number=None, previous_shot=None, **_old):
-        who = "Geiru Context Experimental"
+        who = "Geiru Context"
         if shot_number is not None and int(shot_number) <= int(first_shot):
-            print(f"[{who}] shot {shot_number} is the first shot (first_shot = {first_shot}) - previous latent ignored, latent passed through unchanged")
+            logging.info(f"[{who}] shot {shot_number} is the first shot (first_shot = {first_shot}) - previous latent ignored, latent passed through unchanged")
             return (latent,)
         if not _has_samples(previous_shot):
-            print(f"[{who}] no previous shot latent - latent passed through unchanged")
+            logging.info(f"[{who}] no previous shot latent - latent passed through unchanged")
             return (latent,)
-        samples = latent["samples"]
-        packed = NestedTensor is not None and isinstance(samples, NestedTensor)
-        parts = _split(samples)
-        vi = max(range(len(parts)), key=lambda i: parts[i].ndim)
-        video = parts[vi]
-        if video.ndim != 5:
-            raise ValueError(f"{who}: expected a 5-D video latent [B, C, T, H, W], got {tuple(video.shape)}.")
-        src_parts = _split(previous_shot["samples"])
-        src = _video_first(src_parts)[0]
-        if src.ndim != 5 or src.shape[1] != video.shape[1] or src.shape[3:] != video.shape[3:]:
-            raise ValueError(
-                f"{who}: source latent {tuple(src.shape)} doesn't match this shot {tuple(video.shape)} "
-                "(same model and resolution needed)."
-            )
-        T, Ts = video.shape[2], src.shape[2]
-        Lt, Ls = _frames_of(T), _frames_of(Ts)
-        F_all = min(_aligned_overlap(head_frames, Ls), Lt, Ls)
-        if F_all != int(head_frames):
-            print(f"[{who}] {_overlap_note(head_frames, F_all, Ls, Lt, Ls)}")
-        kf, kb = _drop_fl(drop_last, drop_first, F_all, who)
-        F = F_all - BLOCK * (kf + kb)          # held frames
-        n = _latents_in(F_all) - 5 * (kf + kb)  # held latents
-        if F <= 0 or n <= 0:
-            print(f"[{who}] nothing to hold (overlap {F_all}, drop_last {drop_last}, drop_first {drop_first}) - latent passed through")
-            return (latent,)
-        hs = BLOCK * kf                          # first held frame of this shot
-        sf0 = Ls - F_all + hs                    # matching frame of the previous shot
-        d0 = 5 * kf
-        s0 = 5 * ((Ls - F_all) // BLOCK) + 5 * kf
-        video = video.clone()
-        video[:, :, d0:d0 + n] = src[:, :, s0:s0 + n].to(device=video.device, dtype=video.dtype)
-        parts[vi] = video
-
-        masks = _carry_masks(latent, parts, packed, vi)
-        vmask = masks[vi]
-        vmask = torch.ones_like(video) if vmask.shape != video.shape else vmask.clone()
-        vmask[:, :, d0:d0 + n] = 0.0
-        masks[vi] = vmask
-
-        # ---- audio: the WHOLE overlap (frames 0..F_all-1), minus audio_drop_last off the end ----
-        held_audio = 0
-        ai = _audio_index(parts)
-        si = _audio_index(src_parts)
-        if hold_audio and ai is not None and si is not None:
-            ta, sa = parts[ai], src_parts[si]
-            if ta.ndim == 3:
-                ta = ta.unsqueeze(0)
-            if sa.ndim == 3:
-                sa = sa.unsqueeze(0)
-            if ta.shape[1:-1] != sa.shape[1:-1]:
-                print(f"[{who}] audio latent shapes differ ({tuple(sa.shape)} vs {tuple(ta.shape)}) - audio not held")
-            else:
-                adl = max(0, int(audio_drop_last))
-                want = F_all - adl                          # frames of held audio, from this shot's frame 0
-                if want <= 0:
-                    print(f"[{who}] audio_drop_last {adl} drops the whole overlap ({F_all}) - no audio held")
-                else:
-                    _grid_note(who, want, "audio window")
-                    _overhang_note(who, src, sa, "previous shot")
-                    a0 = 0
-                    at = min(_audio_steps(want), _audio_len(ta))
-                    src0 = _audio_steps(Ls - F_all)         # previous shot's matching frame
-                    at = min(at, _audio_len(sa) - src0)
-                    if at > 0:
-                        ta = ta.clone()
-                        ta[..., a0:a0 + at] = sa[..., src0:src0 + at].to(device=ta.device, dtype=ta.dtype)
-                        parts[ai] = ta
-                        amask = masks[ai]
-                        amask = torch.ones_like(ta) if amask.shape != ta.shape else amask.clone()
-                        amask[..., a0:a0 + at] = 0.0
-                        _feather(amask, a0, at, audio_feather_ticks, from_end=True)
-                        masks[ai] = amask
-                        held_audio = at
-        elif hold_audio:
-            print(f"[{who}] no audio stream in one of the latents - video only")
-
-        out = _pack(latent, parts, masks, packed, who)
-        extra = (f", audio {held_audio} steps ({held_audio / AUDIO_HZ:.2f}s)"
-                 + (f" with a {audio_feather_ticks}-step release" if audio_feather_ticks else "")
-                 if held_audio else ", no audio held")
-        print(f"[{who}] held latents {d0}..{d0 + n - 1} = frames {hs}..{hs + F - 1} "
-              f"<- previous shot's frames {sf0}..{sf0 + F - 1} "
-              f"(drop_last {BLOCK * kb}, drop_first {BLOCK * kf}){extra}")
-        return (out,)
+        return (_hold(who, latent, previous_shot, head_frames, drop_last, drop_first, hold_audio, audio_drop_last,
+                      audio_feather_ticks, at_end=False),)
 
 
 class H3BlockTailAnchorExperimental:
@@ -479,115 +507,18 @@ class H3BlockTailAnchorExperimental:
 
     def _anchor(self, latent, tail_frames, drop_last=0, drop_first=17, hold_audio=True,
                audio_drop_first=0, audio_feather_ticks=0, next_shot=None, first_shot=1, shot_number=None, **_old):
-        who = "Geiru Anchoring Experimental"
+        who = "Geiru Anchoring"
         if shot_number is not None and int(shot_number) <= int(first_shot):
-            print(f"[{who}] shot {shot_number} is the first shot (first_shot = {first_shot}) - next_shot not loaded, latent passed through unchanged")
+            logging.info(f"[{who}] shot {shot_number} is the first shot (first_shot = {first_shot}) - next_shot not loaded, latent passed through unchanged")
             return (latent,)
         if not _has_samples(next_shot):
-            print(f"[{who}] no next shot latent - latent passed through unchanged")
+            logging.info(f"[{who}] no next shot latent - latent passed through unchanged")
             return (latent,)
-        samples = latent["samples"]
-        packed = NestedTensor is not None and isinstance(samples, NestedTensor)
-        parts = _split(samples)
-        vi = max(range(len(parts)), key=lambda i: parts[i].ndim)
-        video = parts[vi]
-        if video.ndim != 5:
-            raise ValueError(f"{who}: expected a 5-D video latent [B, C, T, H, W], got {tuple(video.shape)}.")
-        src_parts = _split(next_shot["samples"])
-        src = _video_first(src_parts)[0]
-        if src.ndim != 5 or src.shape[1] != video.shape[1] or src.shape[3:] != video.shape[3:]:
-            raise ValueError(
-                f"{who}: source latent {tuple(src.shape)} doesn't match this shot {tuple(video.shape)} "
-                "(same model and resolution needed)."
-            )
-        T, Ts = video.shape[2], src.shape[2]
-        Lt, Ls = _frames_of(T), _frames_of(Ts)
-        F_all = min(_aligned_overlap(tail_frames, Lt), Lt, Ls)
-        if F_all != int(tail_frames):
-            print(f"[{who}] {_overlap_note(tail_frames, F_all, Lt, Lt, Ls, 'source')}")
-        kf, kb = _drop_fl(drop_last, drop_first, F_all, who)
-        F = F_all - BLOCK * (kf + kb)
-        n = _latents_in(F_all) - 5 * (kf + kb)
-        if F <= 0 or n <= 0:
-            print(f"[{who}] nothing to hold (overlap {F_all}, drop_last {drop_last}, drop_first {drop_first}) - latent passed through")
-            return (latent,)
-        ws = Lt - F_all                          # this shot's first window frame
-        hs = ws + BLOCK * kf                     # first held frame of this shot
-        sf0 = BLOCK * kf                         # matching source frame
-        d0 = T - _latents_in(F_all) + 5 * kf
-        s0 = 5 * kf
-        video = video.clone()
-        video[:, :, d0:d0 + n] = src[:, :, s0:s0 + n].to(device=video.device, dtype=video.dtype)
-        parts[vi] = video
-
-        masks = _carry_masks(latent, parts, packed, vi)
-        vmask = masks[vi]
-        vmask = torch.ones_like(video) if vmask.shape != video.shape else vmask.clone()
-        vmask[:, :, d0:d0 + n] = 0.0
-        masks[vi] = vmask
-
-        # ---- audio: the WHOLE window (this shot's last F_all frames), minus audio_drop_first off the front ----
-        held_audio = 0
-        ai = _audio_index(parts)
-        si = _audio_index(src_parts)
-        if hold_audio and ai is not None and si is not None:
-            ta, sa = parts[ai], src_parts[si]
-            if ta.ndim == 3:
-                ta = ta.unsqueeze(0)
-            if sa.ndim == 3:
-                sa = sa.unsqueeze(0)
-            if ta.shape[1:-1] != sa.shape[1:-1]:
-                print(f"[{who}] audio latent shapes differ ({tuple(sa.shape)} vs {tuple(ta.shape)}) - audio not held")
-            else:
-                adf = max(0, int(audio_drop_first))
-                want = F_all - adf                          # frames of held audio, ending at this shot's last frame
-                if want <= 0:
-                    print(f"[{who}] audio_drop_first {adf} drops the whole window ({F_all}) - no audio held")
-                else:
-                    _grid_note(who, want, "audio window")
-                    _overhang_note(who, src, sa, "next shot")
-                    a1 = _audio_len(ta)                     # the window ends at this shot's end
-                    src1 = min(_audio_steps(F_all), _audio_len(sa))   # source frame F_all
-                    at = _audio_steps(F_all) - _audio_steps(adf)
-                    at = max(0, min(at, a1, src1))
-                    a0 = a1 - at
-                    if at > 0:
-                        ta = ta.clone()
-                        ta[..., a0:a1] = sa[..., src1 - at:src1].to(device=ta.device, dtype=ta.dtype)
-                        parts[ai] = ta
-                        amask = masks[ai]
-                        amask = torch.ones_like(ta) if amask.shape != ta.shape else amask.clone()
-                        amask[..., a0:a1] = 0.0
-                        _feather(amask, a0, at, audio_feather_ticks, from_end=False)
-                        masks[ai] = amask
-                        held_audio = at
-        elif hold_audio:
-            print(f"[{who}] no audio stream in one of the latents - video only")
-
-        out = _pack(latent, parts, masks, packed, who)
-        extra = (f", audio {held_audio} steps ({held_audio / AUDIO_HZ:.2f}s)"
-                 + (f" with a {audio_feather_ticks}-step release" if audio_feather_ticks else "")
-                 if held_audio else ", no audio held")
-        print(f"[{who}] held latents {d0}..{d0 + n - 1} = frames {hs}..{hs + F - 1} "
-              f"<- source frames {sf0}..{sf0 + F - 1} "
-              f"(drop_last {BLOCK * kb}, drop_first {BLOCK * kf}){extra}")
-        return (out,)
+        return (_hold(who, latent, next_shot, tail_frames, drop_last, drop_first, hold_audio, audio_drop_first,
+                      audio_feather_ticks, at_end=True),)
 
 
-# --------------------------------------------------------------------------- anchoring (tail)
-
-
-# --------------------------------------------------------------------------- tail refresh (latent only)
-
-
-# --------------------------------------------------------------------------- reference lock
-
-
-# --------------------------------------------------------------------------- color match to a chosen clip
-
-
-# --------------------------------------------------------------------------- Geiru Prophecy Sampler
-
+# --------------------------------------------------------------------------- Geiru Shot Counter
 
 class H3ClownShotCounter:
     """Shot counter for a chain: follows the Save Latent's clip_index, counts saved latents, or a classic box."""
@@ -668,9 +599,9 @@ class H3ClownShotCounter:
         else:
             last = self._saved_shot(latent_prefix)
             shot = last + 1
-            print(f"[Geiru Shot Counter] count saved latents: last saved clip {last} -> shot {shot}")
+            logging.info(f"[Geiru Shot Counter] count saved latents: last saved clip {last} -> shot {shot}")
             if last == 0 and self._auto_mode_only(latent_prefix):
-                print("[Geiru Shot Counter] only auto-mode saves found (name_00001_.safetensors): those numbers restart "
+                logging.warning("[Geiru Shot Counter] only auto-mode saves found (name_00001_.safetensors): those numbers restart "
                       "every run, so they aren't counted - starting at shot 1. Use manual numbering on Save Latent "
                       "(or the classic counter) to count shots.")
         return {"ui": {"clown_shot": [shot], "clown_classic": [bool(use_classic_counter)]},
@@ -691,7 +622,7 @@ try:
         except Exception as e:
             return _web.json_response({"error": str(e)}, status=400)
 except Exception as _e:
-    print(f"[clown nodes] saved_shot route not registered: {_e}")
+    logging.warning(f"[Geiru Shot Counter] saved_shot route not registered: {_e}")
 
 
 NODE_CLASS_MAPPINGS = {

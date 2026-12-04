@@ -2,7 +2,7 @@
 import pytest
 import torch
 
-from _harness import load
+from _harness import load, logged
 
 trim_mod = load("geiru_context_trim")
 SR, FPS, N = 48000, 24.0, 243
@@ -76,14 +76,14 @@ def test_unknown_last_shot_always_cuts_the_end(shot, head, tail):
     assert trim(shot, last=0)[2:4] == (head, tail)
 
 
-def test_clips_past_last_shot_are_cut_and_warned(capsys):
+def test_clips_past_last_shot_are_cut_and_warned(caplog):
     """B7: a chain that goes on past last_shot used to keep the end of every clip from there on."""
     assert trim(10, last=10)[2:4] == (22, 0)
-    capsys.readouterr()
+    caplog.clear()
     assert trim(11, last=10)[2:4] == (22, 17)
-    assert "shot 11 is past last_shot 10" in capsys.readouterr().out
+    assert "shot 11 is past last_shot 10" in logged(caplog)
     trim(9, last=10)
-    assert "past last_shot" not in capsys.readouterr().out
+    assert "past last_shot" not in logged(caplog)
 
 
 @pytest.mark.parametrize("shot, last", [(2, 0), (10, 10), (1, 1)])
