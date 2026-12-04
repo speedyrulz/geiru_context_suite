@@ -145,9 +145,29 @@ def _protection_off(latent):
     return isinstance(latent, dict) and latent.get("geiru_protection", True) is False
 
 
+_SOURCE = {}          # the last source clip loaded from a folder: {"key": ..., "latent": ...}
+
+
+def _source_key(cls, folder, clip):
+    """What the loaded clip depends on: the loader, the folder, the clip and the loader's own IS_CHANGED (for Geiru
+    Load Latent the file's path and time). ComfyUI decides when to load a Load Latent again from the same value.
+    None (don't keep it) if the loader has no IS_CHANGED or can't tell."""
+    fn = getattr(cls, "IS_CHANGED", None)
+    if fn is None:
+        return None
+    try:
+        stamp = fn(latent_path=folder, clip_index=int(clip))
+    except Exception:
+        return None
+    if not isinstance(stamp, str):                 # NaN (always changed) or anything else: never kept
+        return None
+    return (getattr(cls, "__module__", ""), getattr(cls, "__qualname__", str(cls)), folder, int(clip), stamp)
+
+
 def _load_source(folder, clip, who):
     """Load clip `clip` from a chain's latent folder (clip N is saved as <prefix>_0000N), so source_clip picks the
-    latent by itself. Uses Motion Context's Load Latent when that pack is installed, else Geiru Load Latent."""
+    latent by itself. Uses Motion Context's Load Latent when that pack is installed, else Geiru Load Latent.
+    The clip is kept until its file changes, so a chain doesn't read the same source clip again for every shot."""
     cls = None
     try:
         import nodes as comfy_nodes
@@ -156,9 +176,16 @@ def _load_source(folder, clip, who):
         cls = None
     if cls is None:
         from .geiru_latent_io import GeiruLoadLatent as cls
+    key = _source_key(cls, folder, clip)
+    if key is not None and _SOURCE.get("key") == key:
+        print(f"[{who}] source clip {clip} from {folder} (unchanged since it was loaded)")
+        return dict(_SOURCE["latent"])
     inst = cls()
     out = getattr(inst, getattr(cls, "FUNCTION", "load"))(latent_path=folder, clip_index=int(clip))[0]
     print(f"[{who}] source clip {clip} loaded from {folder}")
+    _SOURCE.clear()
+    if key is not None and isinstance(out, dict):
+        _SOURCE.update(key=key, latent=dict(out))
     return out
 
 

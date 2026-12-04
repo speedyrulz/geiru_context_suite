@@ -438,3 +438,68 @@ def test_restore_leaves_wrappers_it_did_not_make():
     ws = wrappers_of(m2, OUTER, kf.RESTORE_KEY)
     assert ws[0] is foreign and len(ws) == 2
     assert wrappers_of(m, OUTER, kf.RESTORE_KEY) == [foreign]          # the model passed in is never changed
+
+
+# ---------------------------------------------------------------- P3: the source clip is loaded once
+
+def _loader(stamps, calls):
+    class MCLoad:
+        FUNCTION = "load_it"
+
+        @classmethod
+        def IS_CHANGED(cls, latent_path, clip_index):
+            return stamps[0]
+
+        def load_it(self, latent_path, clip_index):
+            calls.append((latent_path, clip_index))
+            return (av_latent(T, A, video_offset=SRC + len(calls)), clip_index, clip_index + 1)
+    return MCLoad
+
+
+def test_source_clip_loaded_once_until_it_changes(monkeypatch):
+    kf._SOURCE.clear()
+    stamps, calls = ["clip_00001:1"], []
+    fake = types.ModuleType("nodes")
+    fake.NODE_CLASS_MAPPINGS = {"MiniMaxH3MotionContextLoadLatent": _loader(stamps, calls)}
+    monkeypatch.setitem(sys.modules, "nodes", fake)
+    for shot in (2, 3, 4):
+        out, _ = graft(context_output(), keyframe=None, latent_folder="chain", shot_number=shot)
+        assert v0(out)[0].item() == SRC + 1
+    assert calls == [("chain", 1)]
+    stamps[0] = "clip_00001:2"                                     # re-rolled
+    out, _ = graft(context_output(), keyframe=None, latent_folder="chain", shot_number=5)
+    assert v0(out)[0].item() == SRC + 2 and len(calls) == 2
+    graft(context_output(), keyframe=None, latent_folder="chain", shot_number=5, source_clip=2)
+    assert calls[-1] == ("chain", 2)                                # another clip: loaded
+
+
+@pytest.mark.parametrize("stamp", [float("nan"), None])
+def test_source_clip_not_kept_when_the_loader_cant_tell(monkeypatch, stamp):
+    kf._SOURCE.clear()
+    calls = []
+    cls = _loader([stamp], calls)
+    if stamp is None:
+        del cls.IS_CHANGED
+    fake = types.ModuleType("nodes")
+    fake.NODE_CLASS_MAPPINGS = {"MiniMaxH3MotionContextLoadLatent": cls}
+    monkeypatch.setitem(sys.modules, "nodes", fake)
+    for _ in range(2):
+        graft(context_output(), keyframe=None, latent_folder="chain")
+    assert len(calls) == 2
+
+
+def test_source_clip_from_geiru_load_latent_reloads_after_a_re_roll(out_dirs, monkeypatch):
+    kf._SOURCE.clear()
+    monkeypatch.setitem(sys.modules, "nodes", types.ModuleType("nodes"))
+    sys.modules["nodes"].NODE_CLASS_MAPPINGS = {}
+    reads, real = [], io._st_load
+    monkeypatch.setattr(io, "_st_load", lambda p: reads.append(p) or real(p))
+    path = io.GeiruSaveLatent().save(source_clip(), "chain/clip", clip_index=1)
+    for _ in range(3):
+        out, _ = graft(context_output(), keyframe=None, latent_folder="chain")
+        assert v0(out)[0].item() == SRC
+    assert len(reads) == 1
+    io.GeiruSaveLatent().save(av_latent(T, A, video_offset=SRC * 2), "chain/clip", clip_index=1)
+    out, _ = graft(context_output(), keyframe=None, latent_folder="chain")
+    assert len(reads) == 2 and v0(out)[0].item() == SRC * 2
+    assert path is not None
