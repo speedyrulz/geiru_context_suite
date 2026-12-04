@@ -265,10 +265,12 @@ class H3ClownContextExperimental:
             "head_frames": ("INT", {"default": 39, "min": 5, "max": 124, "step": 17, "round": 1,
                                     "tooltip": "Overlap in frames (use the audio overlap, e.g. 39). This shot's frames "
                                                "0..head_frames-1 line up with the previous shot's last head_frames frames."}),
-            "drop_last": ("INT", {"default": 0, "min": 0, "max": 4096, "step": 17,
+            # 39 / 17 / 0 is the recommended setup (README, Context Trim and every bundled workflow). Saved workflows keep
+            # their own values: widgets_values are stored by position.
+            "drop_last": ("INT", {"default": 17, "min": 0, "max": 4096, "step": 17,
                                    "tooltip": "Frames dropped from the END (the latest frames of the overlap) and generated freely, "
                                               + DROP_TIP + " 39 with 17 -> previous 204-225 held in this shot's 0-21; 22-38 free."}),
-            "drop_first": ("INT", {"default": 17, "min": 0, "max": 4096, "step": 17,
+            "drop_first": ("INT", {"default": 0, "min": 0, "max": 4096, "step": 17,
                                   "tooltip": "Frames dropped from the BEGINNING (the earliest frames of the overlap) and generated freely, "
                                              + DROP_TIP + " 39 with 17 -> previous 221-242 held in this shot's 17-38; 0-16 free."}),
             "hold_audio": ("BOOLEAN", {"default": True,
@@ -309,7 +311,7 @@ class H3ClownContextExperimental:
             print("[Geiru Context] degradation protection off - Keystone, Late Lock and Context Noise will pass through")
         return (out,)
 
-    def _anchor(self, latent, head_frames, drop_last=0, drop_first=17, hold_audio=True, first_shot=1,
+    def _anchor(self, latent, head_frames, drop_last=17, drop_first=0, hold_audio=True, first_shot=1,
                audio_drop_last=0, audio_feather_ticks=0, shot_number=None, previous_shot=None, **_old):
         who = "Geiru Context Experimental"
         if shot_number is not None and int(shot_number) <= int(first_shot):

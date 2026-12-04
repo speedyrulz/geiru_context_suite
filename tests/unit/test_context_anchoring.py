@@ -58,8 +58,17 @@ def test_context_39_drop_last_17(shots):
     assert out["geiru_held"] is True and out["geiru_protection"] is True
 
 
+def test_context_defaults_are_the_recommended_setup(shots):
+    """B6: 39 / drop_last 17 / drop_first 0, the setup the README, Context Trim and the bundled workflows use."""
+    req = nodes.H3ClownContextExperimental.INPUT_TYPES()["required"]
+    assert (req["head_frames"][1]["default"], req["drop_last"][1]["default"], req["drop_first"][1]["default"]) == (39, 17, 0)
+    lat, prev = shots
+    out = nodes.H3ClownContextExperimental().anchor(lat, 39, shot_number=2, previous_shot=prev)[0]
+    assert held_latents(split(out, "noise_mask")[0]) == list(range(0, 7))
+
+
 def test_context_39_drop_first_17(shots):
-    """The node's current default (drop_first 17): latents 5..11 <- previous 65..71."""
+    """The old default (drop_last 0 / drop_first 17): latents 5..11 <- previous 65..71."""
     lat, prev = shots
     out = ctx(lat, prev, drop_last=0, drop_first=17)
     v, _ = split(out)
