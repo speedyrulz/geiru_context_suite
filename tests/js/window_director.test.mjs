@@ -24,6 +24,13 @@ beforeEach(async () => {
 
 const busy = () => button(node, "Approve").disabled;
 
+// the node fetches its status again when run_name changes: the same, from a test
+async function refresh() {
+  const w = widget(node, "run_name");
+  w.callback?.(w.value);
+  await settle();
+}
+
 // the server's side of a finished window: the status event, then the run's success
 async function finish(s) {
   status = { ...status, ...s };
@@ -83,6 +90,49 @@ test("Reset asks first", async () => {
   dialogs.answer = true;
   await click(button(node, "Reset"));
   assert.equal(api.posted.filter(([p]) => p === "/geiru_window_director/reset").length, 1);
+});
+
+test("F1: Branch asks for a name, copies the take and carries on in the copy", async () => {
+  status = { ...status, total: 0 };
+  await refresh();
+  assert.equal(button(node, "Branch").disabled, true);              // nothing saved yet
+  status = { ...status, total: 3, approved: 2, pending: 3, thumbs: { 1: 5, 2: 6, 3: 7 } };
+  api.routes["/geiru_window_director/branch"] = (body) =>
+    [200, { ...status, run: "take1_b", msg: `copied from '${body.run}'` }];
+  await refresh();
+  assert.equal(button(node, "Branch").disabled, false);
+  dialogs.text = null;                                  // Cancel
+  await click(button(node, "Branch"));
+  assert.deepEqual(dialogs.prompt.at(-1)[1], "take1_b");
+  assert.equal(api.posted.filter(([p]) => p === "/geiru_window_director/branch").length, 0);
+  dialogs.text = "take1_b";
+  await click(button(node, "Branch"));
+  assert.deepEqual(api.posted.at(-1), ["/geiru_window_director/branch", { run: "take1", to: "take1_b" }]);
+  assert.equal(widget(node, "run_name").value, "take1_b");
+  assert.match(text(node), /copied from 'take1'/);
+});
+
+test("F1: a Branch the server turns down says why and keeps the take", async () => {
+  status = { ...status, approved: 1, pending: 2 };
+  api.routes["/geiru_window_director/branch"] = () => [400, { error: "'take1_b' already exists - pick another name" }];
+  await refresh();
+  dialogs.text = "take1_b";
+  await click(button(node, "Branch"));
+  assert.equal(widget(node, "run_name").value, "take1");
+  assert.match(text(node), /already exists/);
+  assert.equal(app.queued, 0);
+});
+
+test("F1: the copy's suggested name counts up", async () => {
+  status = { ...status, approved: 1, pending: 2 };
+  widget(node, "run_name").value = "take1_b";
+  await refresh();
+  dialogs.text = null;
+  await click(button(node, "Branch"));
+  assert.equal(dialogs.prompt.at(-1)[1], "take1_b2");
+  widget(node, "run_name").value = "take1_b2";
+  await click(button(node, "Branch"));
+  assert.equal(dialogs.prompt.at(-1)[1], "take1_b3");
 });
 
 test("B12: another prompt finishing, or another tab's Cancel, doesn't free the buttons", async () => {

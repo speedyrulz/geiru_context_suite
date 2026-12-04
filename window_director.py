@@ -10,6 +10,7 @@ normal when Window Director isn't plugged in.
 Each window is saved to output/geiru_window_director/<run_name>/ (only the latents that window made), so a run can be
 picked up again after a restart and any earlier window can be rewound to.
 """
+import asyncio
 import json
 import logging
 import os
@@ -176,6 +177,59 @@ def _drop_from(d, t):
                     _CACHE.pop(os.path.join(d, f), None)
             except ValueError:
                 pass
+
+
+def _saving(f):
+    """A file a save is still writing (it gets renamed into place when done)."""
+    return f.endswith(".tmp") or ".tmp." in f
+
+
+def _link_or_copy(src, dst):
+    """Hard-link src at dst (no extra disk space), or copy it where the disk can't. -> whether it was linked."""
+    try:
+        os.link(src, dst)
+        return True
+    except OSError:
+        shutil.copy2(src, dst)
+        return False
+
+
+def _branch(src_name, dst_name):
+    """Copy take src_name to a new take dst_name, to try another way from some window on without losing this one.
+    Every file in a take is replaced when it's saved again, never changed in place, so the copy hard-links them
+    where the disk allows it: no extra space until a window is made again in one of the two takes.
+    -> (the new take's run name, whether every file was linked)."""
+    src_safe, dst_safe = _safe_name(src_name), _safe_name(dst_name)
+    src = _run_dir(src_safe, make=False)
+    if _read_meta(src) is None:
+        raise ValueError(f"'{src_safe}' has nothing saved to branch from")
+    if dst_safe == src_safe:
+        raise ValueError("give the copy a new run name")
+    dst = _run_dir(dst_safe, make=False)
+    if os.path.exists(dst) and (not os.path.isdir(dst) or os.listdir(dst)):
+        raise ValueError(f"'{dst_safe}' already exists - pick another name")
+    # made under a hidden name, then renamed into place: a copy cut short never looks like a take
+    tmp = os.path.join(_base_dir(), f".{dst_safe}.branch-{os.urandom(4).hex()}")
+    linked = True
+    try:
+        for root, _dirs, files in os.walk(src):
+            out = os.path.join(tmp, os.path.relpath(root, src))
+            os.makedirs(out, exist_ok=True)
+            for f in files:
+                if not _saving(f):
+                    linked = _link_or_copy(os.path.join(root, f), os.path.join(out, f)) and linked
+        meta = _read_meta(tmp) or {}
+        meta["branched_from"] = src_safe
+        _write_meta(tmp, meta)                   # a new file: the original take's run.json isn't touched
+        if os.path.isdir(dst):
+            os.rmdir(dst)                        # an empty folder of that name
+        os.replace(tmp, dst)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    logging.info(f"[{WHO}] '{src_safe}' copied to '{dst_safe}'" +
+                 (" (the files are shared on disk until a window is made again)" if linked else ""))
+    return dst_safe, linked
 
 
 # ---------------------------------------------------------------- little previews for the strip
@@ -763,6 +817,23 @@ try:
         if os.path.isdir(d):
             shutil.rmtree(d, ignore_errors=True)
         return web.json_response(_status(None, name, "run cleared - press Run/Re-roll to make window 1"))
+
+    @PromptServer.instance.routes.post("/geiru_window_director/branch")
+    @same_origin                                   # it writes files: same-origin requests only
+    async def _route_branch(request):
+        try:
+            body = await request.json()
+        except Exception:
+            body = None
+        if not isinstance(body, dict) or not str(body.get("to") or "").strip():
+            return web.json_response({"error": "give the copy a run name"}, status=400)
+        src = _safe_name(body.get("run", "take1"))
+        try:
+            name, _ = await asyncio.get_running_loop().run_in_executor(None, _branch, src, str(body["to"]))
+        except (ValueError, OSError) as e:
+            return web.json_response({"error": str(e)}, status=400)
+        msg = f"copied from '{src}' - carry on here; '{src}' stays as it was"
+        return web.json_response(_status(_read_meta(_run_dir(name, make=False)), name, msg))
 except Exception as _e:
     logging.warning(f"[{WHO}] buttons' status routes not loaded: {_e}")
 

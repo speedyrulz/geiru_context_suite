@@ -158,6 +158,7 @@ model → Geiru Hybrid Windows → Geiru Window Director → guider / sampler �
 | **Replace selected** | Once every window is made: makes only the window you clicked again, between its neighbours. Its start and the frames it hands to the next window are kept, so write the new middle to arrive there. Not window 1. |
 | **Direct** | Approves on a loop until every window is made. |
 | **Blend all** | Runs the blended last steps over the whole video (**Join all** with `bypass_blend` on). |
+| **Branch** | Copies this take to a new run name and carries on in the copy. Rewind or Replace there to try another way; the original take stays as it is. The copy shares the window files on disk until a window is made again. |
 | **Reset** | Clears this run's saved windows. |
 
 The strip shows one square per window (green = approved, yellow = ready, blue = rendering). Hover over a square to play a rough preview of that window.

@@ -442,6 +442,102 @@ def test_reset_route_refuses_other_sites(out_dirs, headers):
     assert status == 403 and os.path.isdir(d)
 
 
+def _branch(body, headers=SAME_ORIGIN):
+    return call(route("POST", "/geiru_window_director/branch"), FakeRequest("POST", headers=headers, body=body))
+
+
+def test_branch_copies_the_take_and_the_copy_goes_its_own_way(out_dirs):
+    """F1: Branch copies a take to a new run name. The two then change separately."""
+    d = wd._run_dir("take1")
+    for _ in range(3):
+        _direct("approve")
+    files = sorted(os.listdir(d))
+    status, body = _branch({"run": "take1", "to": "take1 b"})
+    assert status == 200 and body["run"] == "take1_b" and body["total"] == 3 and body["pending"] == 3
+    assert "copied from 'take1'" in body["msg"] and body["thumbs"].keys() == {"1", "2", "3"}
+    b = wd._run_dir("take1_b", make=False)
+    assert sorted(os.listdir(b)) == files
+    for f in files:
+        if f != "run.json":
+            with open(os.path.join(d, f), "rb") as x, open(os.path.join(b, f), "rb") as y:
+                assert x.read() == y.read()
+            assert os.path.samefile(os.path.join(d, f), os.path.join(b, f))    # hard-linked: no extra space
+    assert wd._read_meta(b)["branched_from"] == "take1"
+    assert "branched_from" not in wd._read_meta(d)
+    assert not [f for f in os.listdir(wd._base_dir()) if f.startswith(".")]
+
+    # a rewind in the copy leaves the original take as it was
+    before = {f: open(os.path.join(d, f), "rb").read() for f in files}
+    wd.run_directed({"run_name": "take1_b", "action": "rewind", "window": 2, "new_seed": True}, *_take())
+    assert _windows(b) == ["window_001.pt", "window_002.pt"]
+    assert {f: open(os.path.join(d, f), "rb").read() for f in files} == before
+    assert not os.path.samefile(os.path.join(d, "window_002.pt"), os.path.join(b, "window_002.pt"))
+
+
+def test_branch_copies_where_the_disk_cant_link(out_dirs, monkeypatch):
+    def no_links(src, dst):
+        raise OSError("hard links not supported")
+    monkeypatch.setattr(wd.os, "link", no_links)
+    d = wd._run_dir("take1")
+    _direct("approve")
+    assert wd._branch("take1", "copy") == ("copy", False)
+    b = wd._run_dir("copy", make=False)
+    assert sorted(os.listdir(b)) == sorted(os.listdir(d))
+    assert not os.path.samefile(os.path.join(d, "window_001.pt"), os.path.join(b, "window_001.pt"))
+
+
+def test_branch_skips_a_save_in_progress(out_dirs):
+    d = wd._run_dir("take1")
+    _direct("approve")
+    for f in ("window_002.pt.tmp", "run.json.tmp", "window_002_thumb.tmp.png"):
+        open(os.path.join(d, f), "wb").close()
+    wd._branch("take1", "copy")
+    assert not [f for f in os.listdir(wd._run_dir("copy", make=False)) if "tmp" in f]
+
+
+@pytest.mark.parametrize("body, error", [
+    ({"run": "take1", "to": ""}, "give the copy a run name"),
+    ({"run": "take1"}, "give the copy a run name"),
+    (["not", "a", "dict"], "give the copy a run name"),
+    ({"run": "take1", "to": "take1"}, "new run name"),
+    ({"run": "nothing", "to": "x"}, "'nothing' has nothing saved"),
+    ({"run": "take1", "to": "taken"}, "'taken' already exists"),
+])
+def test_branch_refuses(out_dirs, body, error):
+    _direct("approve")
+    wd._write_meta(wd._run_dir("taken"), {"total": 1})
+    status, out = _branch(body)
+    assert status == 400 and error in out["error"]
+    assert sorted(os.listdir(wd._base_dir())) == ["take1", "taken"]
+
+
+def test_branch_into_an_empty_folder(out_dirs):
+    _direct("approve")
+    os.makedirs(wd._run_dir("empty"), exist_ok=True)
+    assert _branch({"run": "take1", "to": "empty"})[0] == 200
+    assert _windows(wd._run_dir("empty", make=False)) == ["window_001.pt"]
+
+
+def test_a_branch_cut_short_leaves_nothing(out_dirs, monkeypatch):
+    _direct("approve")
+
+    def full(src, dst):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(wd.os, "link", full)
+    monkeypatch.setattr(wd.shutil, "copy2", full)
+    status, out = _branch({"run": "take1", "to": "copy"})
+    assert status == 400 and "No space left" in out["error"]
+    assert sorted(os.listdir(wd._base_dir())) == ["take1"]
+
+
+@pytest.mark.parametrize("headers", [{"Host": "192.168.1.20:8188", "Origin": "http://evil.example"},
+                                     {"Host": "192.168.1.20:8188"}])
+def test_branch_refuses_other_sites(out_dirs, headers):
+    _direct("approve")
+    assert _branch({"run": "take1", "to": "copy"}, headers)[0] == 403
+    assert sorted(os.listdir(wd._base_dir())) == ["take1"]
+
+
 def test_director_node_needs_hybrid_windows():
     with pytest.raises(RuntimeError, match="plug the model from Geiru Hybrid Windows"):
         wd.GeiruWindowDirector().patch(make_patcher())

@@ -65,6 +65,50 @@ function hideWidget(w) {
 
 let live = null;      // the Director node whose render is running
 
+// ask for a line of text: ComfyUI's own dialog where the frontend has one (the desktop app has no window.prompt)
+async function ask(message, value) {
+  const dlg = app.extensionManager?.dialog;
+  if (typeof dlg?.prompt === "function") {
+    try { return await dlg.prompt({ title: "Geiru Window Director", message, defaultValue: value }); } catch (e) { /* below */ }
+  }
+  return typeof window.prompt === "function" ? window.prompt(message, value) : null;
+}
+
+// a name for a copy of take `name`: take1 -> take1_b -> take1_b2 -> take1_b3 ...
+function copyName(name) {
+  const m = /^(.*)_b(\d*)$/.exec(name);
+  return m ? `${m[1]}_b${(parseInt(m[2] || "1", 10) || 1) + 1}` : `${name}_b`;
+}
+
+async function branch(node) {
+  const g = node._gwd;
+  if (g.awaiting) return;
+  const from = runName(node);
+  const to = await ask(`Copy take '${from}' to a new run name, and carry on in the copy:`, copyName(safe(from)));
+  if (to == null || !String(to).trim()) return;
+  let msg;
+  try {
+    const r = await api.fetchApi("/geiru_window_director/branch", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ run: from, to }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (r.ok && j.run) {
+      g.directing = false;
+      const w = W(node, "run_name");
+      if (w) w.value = j.run;
+      g.status = j;
+      node.setDirtyCanvas?.(true, true);
+      paint(node);
+      return;
+    }
+    msg = j.error || `couldn't copy it (${r.status})`;
+  } catch (err) {
+    msg = "couldn't copy it - is ComfyUI running?";
+  }
+  g.status = { ...(g.status || {}), msg };
+  paint(node);
+}
+
 // little previews: each made window's square shows its first frame, and hovering plays the window
 const thumbURL = (node, i, kind, v) =>
   api.apiURL(`/geiru_window_director/thumb?run=${encodeURIComponent(runName(node))}&t=${i}&kind=${kind}&v=${v}`);
@@ -159,6 +203,7 @@ function paint(node) {
   g.blend.title = bypass ? "Once every window is made: join them as approved, no blend steps."
                          : "Once every window is made: the blended last steps over the whole video.";
   g.reset.disabled = busy;
+  g.branch.disabled = busy || !total;
   // Stop always gives the buttons back, even when a run never reports back (say it was deleted from the queue)
   const stop = !!(g.directing || busy);
   g.direct.textContent = stop ? "Stop" : "Direct";
@@ -323,8 +368,11 @@ app.registerExtension({
       const replace = mk("Replace selected", "Once every window is made: click a window in the strip (2 or later), then press this to make only that window again, between its neighbours. The windows after it are kept, and so are the frames it hands to the next window.");
       const direct = mk("Direct", DIRECT_TIP);
       const blend = mk("Blend all", "Once every window is made: the blended last steps over the whole video.");
+      const branchB = mk("Branch", "Copy this take to a new run name and carry on in the copy: Rewind or Replace there "
+                                   + "to try another way, and this take stays as it is. The copy shares the window "
+                                   + "files on disk until a window is made again. Doesn't queue anything.");
       const reset = mk("Reset", "Clear this run's saved windows. Doesn't queue anything.");
-      const rows = [[approve, reroll], [rewind, replace], [direct, blend], [reset]].map((bs) => {
+      const rows = [[approve, reroll], [rewind, replace], [direct, blend], [branchB, reset]].map((bs) => {
         const row = document.createElement("div");
         row.className = "gwd-row";
         row.append(...bs);
@@ -341,12 +389,13 @@ app.registerExtension({
         getMinHeight: () => contentHeight(root) ?? 150,
       });
       dom.computeSize = (width) => [width, contentHeight(root) ?? 150];
-      this._gwd = { root, status: null, awaiting: false, directing: false, meta, strip, approve, reroll, rewind, replace, direct, blend, reset };
+      this._gwd = { root, status: null, awaiting: false, directing: false, meta, strip, approve, reroll, rewind, replace, direct, blend, branch: branchB, reset };
       approve.onclick = (e) => { e.stopPropagation(); this._gwd.directing = false; press(this, "approve"); };
       reroll.onclick = (e) => { e.stopPropagation(); this._gwd.directing = false; press(this, "reroll"); };
       rewind.onclick = (e) => { e.stopPropagation(); this._gwd.directing = false; press(this, "rewind"); };
       replace.onclick = (e) => { e.stopPropagation(); this._gwd.directing = false; press(this, "replace"); };
       blend.onclick = (e) => { e.stopPropagation(); this._gwd.directing = false; press(this, "blend"); };
+      branchB.onclick = (e) => { e.stopPropagation(); branch(this); };
       direct.onclick = (e) => {
         e.stopPropagation();
         if (this._gwd.awaiting) { stop(this); return; }

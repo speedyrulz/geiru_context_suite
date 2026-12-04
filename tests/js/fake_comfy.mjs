@@ -46,8 +46,10 @@ globalThis.document = {
 };
 globalThis.window ||= globalThis;
 globalThis.requestAnimationFrame ||= (fn) => setTimeout(fn, 0);
-export const dialogs = { confirm: [], answer: true };     // what confirm() was asked, and what it answers
+export const dialogs = { confirm: [], answer: true,       // what confirm() was asked, and what it answers
+                         prompt: [], text: null };         // what prompt() was asked, and what it answers (null: Cancel)
 globalThis.confirm = (msg) => { dialogs.confirm.push(msg); return dialogs.answer; };
+globalThis.prompt = (msg, value) => { dialogs.prompt.push([msg, value]); return dialogs.text; };
 
 // ---------------------------------------------------------------- api
 
