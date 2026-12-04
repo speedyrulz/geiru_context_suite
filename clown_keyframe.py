@@ -189,9 +189,6 @@ def _load_source(folder, clip, who):
     return out
 
 
-def _frames_before(n_latents):
-    return _frames_of(n_latents)
-
 CATEGORY = "Geiru Context Suite"
 PLACEMENTS = ["keystone front", "keystone front + back", "capstone front + back", "keystone front + capstone back"]
 
@@ -317,7 +314,7 @@ class H3ClownKeyframe:
             vmask[:, :, dst:dst + 1] = 0.0                    # locked
         masks[vi] = vmask
         name = lambda i: "keystone" if i == key_src else "capstone"
-        note = ", ".join(f"{name(s_i)} (clip {src_n} latent {s_i}) -> latent {dst} = frame {_frames_before(dst)}" for dst, s_i in slots)
+        note = ", ".join(f"{name(s_i)} (clip {src_n} latent {s_i}) -> latent {dst} = frame {_frames_of(dst)}" for dst, s_i in slots)
         if back_lat is not None:
             note += f", {name(back_src)} (clip {src_n} latent {back_src}) tacked onto the back"
         out = _pack(latent, parts, masks, packed, who)

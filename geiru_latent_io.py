@@ -48,6 +48,10 @@ def _drop_frames(geiru_drop):
 
 
 def _under_root(root, path, default=""):
+    """Resolve `path` (relative to `root`, or absolute) inside the folder `root`: the real path, or None if it is
+    empty or would land outside. Real paths (so links can't lead out), the platform's case rules, and a separator
+    after the folder name (so ../output_x is outside). The pack's one folder check: Load / Save Latent, Clown Chain
+    and the Shot Counter all use it."""
     root = os.path.realpath(root)
     p = (path or "").strip().strip('"').strip("'") or default
     if not p:

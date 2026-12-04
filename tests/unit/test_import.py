@@ -31,6 +31,7 @@ def test_module_imports_with_node_mappings(name):
     mod = load(name)
     assert set(mod.NODE_CLASS_MAPPINGS) == set(mod.NODE_DISPLAY_NAME_MAPPINGS)
     for cls in mod.NODE_CLASS_MAPPINGS.values():
+        assert cls.CATEGORY == "Geiru Context Suite"
         types = cls.INPUT_TYPES()
         assert "required" in types
         assert len(cls.RETURN_TYPES) == len(getattr(cls, "RETURN_NAMES", cls.RETURN_TYPES))

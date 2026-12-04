@@ -233,10 +233,7 @@ ANCHOR_AUDIO_INPUTS = {
 }
 
 
-# --------------------------------------------------------------------------- repack
-
-
-# --------------------------------------------------------------------------- context (head)
+# --------------------------------------------------------------------------- Geiru Context and Geiru Anchoring
 
 def _drop_fl(drop_last, drop_first, who):
     """Whole 17-frame blocks to drop from the held window, returned as (earlier, later).
@@ -520,20 +517,7 @@ class H3BlockTailAnchorExperimental:
                       audio_feather_ticks, at_end=True),)
 
 
-# --------------------------------------------------------------------------- anchoring (tail)
-
-
-# --------------------------------------------------------------------------- tail refresh (latent only)
-
-
-# --------------------------------------------------------------------------- reference lock
-
-
-# --------------------------------------------------------------------------- color match to a chosen clip
-
-
-# --------------------------------------------------------------------------- Geiru Prophecy Sampler
-
+# --------------------------------------------------------------------------- Geiru Shot Counter
 
 class H3ClownShotCounter:
     """Shot counter for a chain: follows the Save Latent's clip_index, counts saved latents, or a classic box."""

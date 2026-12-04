@@ -1,9 +1,10 @@
 // Frame math + icons on the clown nodes' frame selectors.
-//   🎈 = Geiru Context settings, 🤡 = Geiru Anchoring settings
-//   e.g. frames 73, drop 17  ->  "🎈 context_drop_last · 17 : 56 total"
+//   🎪 = Geiru Context settings, 🤡 = Geiru Anchoring settings (🎈 is kept for "same for the whole take" on
+//   Hybrid Windows and Window Director)
+//   e.g. head_frames 39, drop_last 17  ->  "🎪 drop_last · 17 : 22 total"
 import { app } from "../../scripts/app.js";
 
-const CTX = "🎈", ANC = "🤡";
+const CTX = "🎪", ANC = "🤡";
 const GROUPS = {
     H3ClownContextExperimental: [{ icon: CTX, total: "head_frames", drops: ["drop_first", "drop_last"] }],
     H3BlockTailAnchorExperimental: [{ icon: ANC, total: "tail_frames", drops: ["drop_first", "drop_last"] }],

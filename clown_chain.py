@@ -20,18 +20,15 @@ from urllib.parse import urlparse, urlsplit
 
 import folder_paths
 
-CATEGORY = "Clown Context Suite"
+from .geiru_latent_io import _under_root
+
+CATEGORY = "Geiru Context Suite"
 
 
-# ---------------------------------------------------------------- paths (from Motion Context nodes.py)
+# ---------------------------------------------------------------- paths
 def _under_output(path):
-    """Resolve `path` inside ComfyUI's output folder. None if it would escape."""
-    root = os.path.realpath(folder_paths.get_output_directory())
-    p = (path or "").strip().strip('"').strip("'") or "h3_context"
-    resolved = os.path.realpath(p if os.path.isabs(p) else os.path.join(root, p))
-    if resolved != root and not resolved.startswith(root + os.sep):
-        return None
-    return resolved
+    """Resolve `path` inside ComfyUI's output folder (h3_context if empty). None if it would escape."""
+    return _under_root(folder_paths.get_output_directory(), path, "h3_context")
 
 
 def _clip_slot_exists(latent_path, clip_index=1):
@@ -71,9 +68,9 @@ def _prefix_slots(prefix):
     sub, name = os.path.dirname(p), os.path.basename(p)
     if not name or name in (".", "..") or os.path.isabs(p):
         return None, None
-    root = os.path.realpath(folder_paths.get_output_directory())
-    folder = os.path.realpath(os.path.join(root, sub))
-    if folder != root and not folder.startswith(root + os.sep):
+    root = folder_paths.get_output_directory()
+    folder = _under_root(root, sub) if sub else os.path.realpath(root)
+    if folder is None:
         return None, None
     return folder, re.compile(re.escape(name) + r"(?:_\d{5}|_\d{5}_|_clip\d{3})\.safetensors(?:\.tmp)?$")
 
@@ -235,4 +232,4 @@ class H3ClownChain:
 register_routes()
 
 NODE_CLASS_MAPPINGS = {"H3ClownChain": H3ClownChain}
-NODE_DISPLAY_NAME_MAPPINGS = {"H3ClownChain": "Clown Chain"}
+NODE_DISPLAY_NAME_MAPPINGS = {"H3ClownChain": "Geiru Chain"}

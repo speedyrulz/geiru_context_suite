@@ -13,11 +13,6 @@ except Exception as _e:  # an older ComfyUI (no MiniMax H3 context windows) shou
     print(f"[Geiru Context Suite] Geiru Hybrid Windows / Window Director not loaded (update ComfyUI): {_e}")
     _HW_NODES, _HW_NAMES = {}, {}
 
-# Clown Chain stays an unchanged copy of nikodemon's Chain node; only its menu name and category are set here.
-_CHAIN_NAMES = {k: "Geiru Chain" for k in _CHAIN_NAMES}
-for _cls in _CHAIN_NODES.values():
-    _cls.CATEGORY = "Geiru Context Suite"
-
 # Geiru Save / Load Latent are copies of nikodemon's Motion Context Save / Load Latent (same file format).
 from .geiru_latent_io import NODE_CLASS_MAPPINGS as _IO_NODES, NODE_DISPLAY_NAME_MAPPINGS as _IO_NAMES
 from .geiru_context_trim import NODE_CLASS_MAPPINGS as _TRIM_NODES, NODE_DISPLAY_NAME_MAPPINGS as _TRIM_NAMES
