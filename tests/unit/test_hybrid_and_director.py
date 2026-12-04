@@ -132,6 +132,46 @@ def test_run_id():
         assert changed != rid
 
 
+def test_run_id_includes_the_inputs():
+    """B11: a different held clip, noise mask, keystone image or keystone attention setting is a different run."""
+    shapes = [torch.Size([1, 24, 72, 4, 6])]
+    sig = torch.linspace(1, 0, 9)
+    lat, mask = torch.randn(1, 24, 72, 4, 6, generator=torch.Generator().manual_seed(0)), torch.ones(1, 1, 72, 4, 6)
+    detail = torch.randn(1, 24, 1, 4, 6)
+    ka = {"keystone_attention": True, "balance": 20.0, "blocks": "0-5", "take_from": "context slice"}
+
+    def rid(**kw):
+        args = dict(latent=lat, mask=mask, h=_handler(detail_latent=detail, ka_settings=ka))
+        args.update(kw)
+        return hw._run_id({"seed": 5}, shapes, sig, [[0, 1, 2]], 3, args["h"], args["latent"], args["mask"])
+
+    base = rid()
+    json.dumps(base)
+    assert rid(latent=lat.clone(), mask=mask.clone()) == base
+    held = lat.clone()
+    held[:, :, :7] += 0.5                                              # another clip held at the start
+    m2 = mask.clone()
+    m2[:, :, :7] = 0
+    for changed in (rid(latent=held), rid(mask=m2), rid(mask=None),
+                    rid(h=_handler(detail_latent=detail + 1, ka_settings=ka)),
+                    rid(h=_handler(detail_latent=None, ka_settings=ka)),
+                    rid(h=_handler(detail_latent=detail, ka_settings={**ka, "balance": 5.0}))):
+        assert changed != base
+    assert hw._tensor_sig(None) is None
+
+
+def test_progress_for(out_dirs):
+    """B11: with crash_protection off, a crashed run's progress file is removed (nothing else would remove it)."""
+    rid = {"seed": 1}
+    path = hw._save_progress(rid, done=torch.ones(1), next_window=2)
+    assert hw._progress_for(types.SimpleNamespace(crash_protection=True), rid)["next_window"] == 2
+    assert hw._progress_for(types.SimpleNamespace(crash_protection=True), {"seed": 2}) is None
+    assert os.path.isfile(path)                                    # a different run: left for its own run to pick up
+    assert hw._progress_for(types.SimpleNamespace(crash_protection=False), rid) is None
+    assert not os.path.exists(path)
+    assert hw._progress_for(types.SimpleNamespace(crash_protection=False), rid) is None   # nothing there: fine
+
+
 def test_crash_progress_round_trip(out_dirs):
     out, _ = out_dirs
     rid = {"seed": 1}

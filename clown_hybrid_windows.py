@@ -100,6 +100,18 @@ def _progress_path():
     return os.path.join(d, PROGRESS_FILE)
 
 
+def _tensor_sig(t):
+    """A cheap fingerprint of a tensor: shape, sums and 64 values spread over it. None for no tensor."""
+    if not torch.is_tensor(t):
+        return None
+    f = t.detach().float()
+    flat = f.flatten()
+    step = max(1, flat.numel() // 64)
+    # the L1 norm, not f.abs().sum(): no full-size copy of a long latent on the GPU
+    return [list(map(int, f.shape)), round(float(f.sum()), 3), round(float(torch.linalg.vector_norm(f, ord=1)), 3),
+            [round(float(v), 4) for v in flat[::step][:64].cpu()]]
+
+
 def _cond_sig(conds):
     """A fingerprint of the prompts (the conditioning tensors), so a changed prompt is never picked up as the same run."""
     sig = []
@@ -108,17 +120,18 @@ def _cond_sig(conds):
         for name in sorted(mc):
             t = getattr(mc[name], "cond", None)
             if torch.is_tensor(t):
-                f = t.detach().float()
-                flat = f.flatten()
-                step = max(1, flat.numel() // 64)
-                sig.append([name, list(map(int, f.shape)), round(float(f.sum()), 3), round(float(f.abs().sum()), 3),
-                            [round(float(v), 4) for v in flat[::step][:64].cpu()]])
+                sig.append([name, *_tensor_sig(t)])
     return sig
 
 
-def _run_id(extra_args, shapes, sigmas, windows, k, h):
-    """What a saved run must match to be picked up again: seed, prompts, latent size, schedule, windows and settings."""
+def _run_id(extra_args, shapes, sigmas, windows, k, h, latent=None, mask=None):
+    """What a saved run must match to be picked up again: seed, prompts, latent size, schedule, windows and settings,
+    and the inputs themselves (the latent with its held frames, the noise mask, the keystone image, keystone
+    attention's settings), so a different held clip or keystone is never picked up as the same run."""
     return {"seed": int(extra_args.get("seed", 0) or 0), "conds": getattr(h, "cond_sig", None),
+            "latent": _tensor_sig(latent), "mask": _tensor_sig(mask),
+            "detail": _tensor_sig(getattr(h, "detail_latent", None)),
+            "ka": dict(getattr(h, "ka_settings", None) or {}),
             "shapes": [list(map(int, sh)) for sh in shapes],
             "sigmas": [round(float(x), 5) for x in sigmas], "windows": [list(map(int, w)) for w in windows],
             "k": int(k), "keystone": bool(h.detail_swap), "capstone": bool(h.back_capstone),
@@ -153,6 +166,17 @@ def _load_progress(run_id):
         logging.info(f"[{WHO}] crash protection: the saved progress is from a different run - starting from the beginning")
         return None
     return data
+
+
+def _progress_for(h, run_id):
+    """The saved progress to pick up for this run, or None. With crash protection off, a file a crashed run left
+    behind is removed (nothing else would ever remove it)."""
+    if not getattr(h, "crash_protection", True):
+        if os.path.isfile(_progress_path()):
+            _clear_progress()
+            logging.info(f"[{WHO}] crash protection is off: removed the progress a crashed run left behind")
+        return None
+    return _load_progress(run_id)
 
 
 def _clear_progress():
@@ -696,23 +720,22 @@ def _hybrid(executor, guider, sigmas, extra_args, callback, noise, latent_image,
                 done[mi].update(new)
 
     key_src = cap_src = None
-    run_id = _run_id(extra_args, shapes, sigmas, windows, k, h)
+    run_id = _run_id(extra_args, shapes, sigmas, windows, k, h, latent_image, denoise_mask)
     start = 0
-    if h.crash_protection:
-        saved = _load_progress(run_id)
-        if saved is not None:
-            dev = st[0].device
-            st = [t.to(device=dev, dtype=p.dtype) for t, p in zip(saved["st"], st)]
-            pins = [t.to(device=dev, dtype=p.dtype) for t, p in zip(saved["pins"], pins)]
-            done = [set(d) for d in saved["done"]]
-            key_src = None if saved["key_src"] is None else saved["key_src"].to(device=dev, dtype=st[0].dtype)
-            cap_src = None if saved["cap_src"] is None else saved["cap_src"].to(device=dev, dtype=st[0].dtype)
-            start = int(saved["next_window"])
-            counter["pass"] = int(saved.get("pass", 0))
-            logging.info(f"[{WHO}] crash protection: picking up the crashed run from window {start + 1} of "
-                         f"{len(windows)}" if start < len(windows) else
-                         f"[{WHO}] crash protection: picking up the crashed run - all windows done, going to the "
-                         f"blended finish")
+    saved = _progress_for(h, run_id)
+    if saved is not None:
+        dev = st[0].device
+        st = [t.to(device=dev, dtype=p.dtype) for t, p in zip(saved["st"], st)]
+        pins = [t.to(device=dev, dtype=p.dtype) for t, p in zip(saved["pins"], pins)]
+        done = [set(d) for d in saved["done"]]
+        key_src = None if saved["key_src"] is None else saved["key_src"].to(device=dev, dtype=st[0].dtype)
+        cap_src = None if saved["cap_src"] is None else saved["cap_src"].to(device=dev, dtype=st[0].dtype)
+        start = int(saved["next_window"])
+        counter["pass"] = int(saved.get("pass", 0))
+        logging.info(f"[{WHO}] crash protection: picking up the crashed run from window {start + 1} of "
+                     f"{len(windows)}" if start < len(windows) else
+                     f"[{WHO}] crash protection: picking up the crashed run - all windows done, going to the "
+                     f"blended finish")
 
     def checkpoint(next_window):
         if not h.crash_protection:
