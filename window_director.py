@@ -53,6 +53,93 @@ def _win_path(d, t):
     return os.path.join(d, f"window_{t:03d}.pt")
 
 
+def _late_path(d, t):
+    return os.path.join(d, f"window_{t:03d}_late.pt")
+
+
+# ---------------------------------------------------------------- window files
+# window_NNN.pt: the latents window NNN made (idx, st, pins, preview, pass; key and cap on window 1). Its later steps
+# (keep_late_steps) go in window_NNN_late.pt, which only Blend all reads. preview isn't stored when it's the same as
+# pins (the usual case). Windows saved before 1.2.0 keep everything in window_NNN.pt and still load.
+
+_CACHE = {}              # path -> (file stamp, window): the current take's windows, each read from disk once
+_CACHE_DIR = [None]      # the take they belong to: another take empties the cache, so only one is kept in RAM
+
+
+def _stamp(p):
+    s = os.stat(p)
+    return (s.st_mtime_ns, s.st_size, s.st_ino)
+
+
+def _cache(folder):
+    if _CACHE_DIR[0] != folder:
+        _CACHE.clear()
+        _CACHE_DIR[0] = folder
+    return _CACHE
+
+
+def _save_atomic(obj, p):
+    torch.save(obj, p + ".tmp")
+    os.replace(p + ".tmp", p)
+
+
+def _as_loaded(w):
+    """A window as the rest of the code reads it: preview filled in from pins, any later steps left on disk."""
+    w = dict(w)
+    if "late" in w:                                  # saved before 1.2.0: read again from the file when needed
+        w["late_inline"] = bool(w.pop("late"))
+    same = w.get("preview_is_pins")
+    if same:
+        w["preview"] = [w["pins"][mi] if s else p for mi, (s, p) in enumerate(zip(same, w["preview"]))]
+    return w
+
+
+def _write_window(folder, t, save):
+    """Save window t (render's dict, `late` included). Written with os.replace, the window file last, so a
+    cancelled or crashed save leaves the take as it was."""
+    save = dict(save)
+    late = save.pop("late", None)
+    same = [p.numel() > 0 and p.shape == q.shape and torch.equal(p, q) for p, q in zip(save["preview"], save["pins"])]
+    if any(same):
+        save["preview"] = [torch.zeros(0) if s else p for s, p in zip(same, save["preview"])]
+        save["preview_is_pins"] = same
+    lp = _late_path(folder, t)
+    if late:
+        save["late_tag"] = os.urandom(8).hex()       # pairs the two files: a late file from another save is ignored
+        _save_atomic({"tag": save["late_tag"], "late": late}, lp)
+    p = _win_path(folder, t)
+    _save_atomic(save, p)
+    if not late and os.path.isfile(lp):
+        os.remove(lp)
+    _cache(folder)[p] = (_stamp(p), _as_loaded(save))
+
+
+def _read_window(folder, t):
+    """Window t of the take in folder, without its later steps. Kept in RAM while its file stays the same, so each
+    press only reads the windows it hasn't seen yet. Raises FileNotFoundError if it isn't there."""
+    p = _win_path(folder, t)
+    stamp = _stamp(p)
+    cache = _cache(folder)
+    hit = cache.get(p)
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    w = _as_loaded(torch.load(p, map_location="cpu", weights_only=True))
+    cache[p] = (stamp, w)
+    return w
+
+
+def _read_late(folder, t, w):
+    """Window t's later steps ({step: latents}), or None if it has none."""
+    if w.get("late_inline"):
+        return torch.load(_win_path(folder, t), map_location="cpu", weights_only=True).get("late") or None
+    tag = w.get("late_tag")
+    lp = _late_path(folder, t)
+    if not tag or not os.path.isfile(lp):
+        return None
+    data = torch.load(lp, map_location="cpu", weights_only=True)
+    return data.get("late") if data.get("tag") == tag else None
+
+
 def _read_meta(d):
     p = os.path.join(d, "run.json")
     if not os.path.isfile(p):
@@ -80,12 +167,13 @@ def _wipe(d):
 
 
 def _drop_from(d, t):
-    """Delete the saved windows t, t+1, ... and their little previews."""
+    """Delete the saved windows t, t+1, ... (with their later steps) and their little previews."""
     for f in os.listdir(d):
         if f.startswith("window_") and f.endswith((".pt", THUMB_PNG, THUMB_WEBP)):
             try:
                 if int(f[7:10]) >= t:
                     os.remove(os.path.join(d, f))
+                    _CACHE.pop(os.path.join(d, f), None)
             except ValueError:
                 pass
 
@@ -235,11 +323,11 @@ def run_directed(d, api, state):
     def load_upto(t):
         """Put windows 1..t back, from their saves."""
         for j in range(1, t + 1):
-            p = _win_path(folder, j)
-            if not os.path.isfile(p):
+            try:
+                w = _read_window(folder, j)
+            except FileNotFoundError:
                 raise RuntimeError(f"{WHO}: window {j} of '{name}' is missing from {folder}. Rewind to window {j} "
-                                   f"to make it again.")
-            w = torch.load(p, map_location="cpu", weights_only=True)
+                                   f"to make it again.") from None
             for mi in range(len(shapes)):
                 new = w["idx"][mi]
                 if not new:
@@ -385,9 +473,7 @@ def run_directed(d, api, state):
                     late[si] = row
                 full["late"] = late
             save = full
-        p = _win_path(folder, t)
-        torch.save(save, p + ".tmp")
-        os.replace(p + ".tmp", p)
+        _write_window(folder, t, save)
         _save_thumb(folder, t, preview[0][ix(dims[0], per_window[wi][0])])     # the little preview in the strip
         del out, x0, fin, shown, capture
         api["free_vram"]()
@@ -432,8 +518,8 @@ def run_directed(d, api, state):
         if k_take < kb < steps and not d.get("bypass_blend", False):
             # start the blend from the saved state of each window at step kb
             for j in range(1, n + 1):
-                w = torch.load(_win_path(folder, j), map_location="cpu", weights_only=True)
-                late = (w.get("late") or {}).get(str(kb))
+                w = _read_window(folder, j)
+                late = (_read_late(folder, j, w) or {}).get(str(kb))
                 if late is None:
                     msg = (f"window {j} of '{name}' has no saved step {kb} (keep_late_steps was off, or "
                            f"finished_handoff was off). Set switch_step back to {k_take}")
@@ -498,7 +584,8 @@ def run_directed(d, api, state):
             raise RuntimeError(f"{WHO}: {msg}.")
         load_upto(n)
         wi = target - 1
-        old = torch.load(_win_path(folder, target), map_location="cpu", weights_only=True)
+        old = _read_window(folder, target)
+        old = dict(old, late=_read_late(folder, target, old))
         nxt = ([set(per_window[wi + 1][mi]) for mi in range(len(shapes))] if wi + 1 < n
                else [set() for _ in shapes])
         redo = [[i for i in old["idx"][mi] if i not in nxt[mi]] for mi in range(len(shapes))]
@@ -513,9 +600,7 @@ def run_directed(d, api, state):
                 st[mi][sl] = fresh0[mi][sl].to(device=st[mi].device, dtype=st[mi].dtype)
                 done[mi].difference_update(redo[mi])
         del fresh0
-        prev = torch.load(_win_path(folder, target - 1), map_location="cpu", weights_only=True)
-        keys["pass"] = int(prev.get("pass", 0))
-        del prev
+        keys["pass"] = int(_read_window(folder, target - 1).get("pass", 0))
         count = int(meta.get("replaced", 0)) + 1
         held = [len([i for i in per_window[wi][mi] if i in done[mi]]) for mi in range(len(shapes))]
         logging.info(f"[{WHO}] '{name}': replace window {target} of {n}: re-making {[len(r) for r in redo]} latents"

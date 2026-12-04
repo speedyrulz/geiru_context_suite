@@ -524,3 +524,129 @@ def test_director_cancelled_render_keeps_windows(out_dirs, action, window):
     assert wd._read_meta(d) == meta
     _direct("approve")                                # and the take carries on
     assert wd._read_meta(d)["approved"] == 3
+
+
+# ---------------------------------------------------------------- Window Director: window files (P2)
+
+def _win(n, value, late=None, preview=None):
+    st = torch.full((1, 2, n, 1, 1), float(value))
+    pins = st + 0.5
+    save = {"idx": [list(range(n))], "st": [st], "pins": [pins],
+            "preview": [pins.clone() if preview is None else preview], "pass": 7}
+    if late is not None:
+        save["late"] = late
+    return save
+
+
+def _restart():
+    """What a ComfyUI restart does to the window cache."""
+    wd._CACHE.clear()
+    wd._CACHE_DIR[0] = None
+
+
+def test_window_files_keep_late_steps_apart_and_previews_once(out_dirs):
+    """P2 (a, b): later steps go in window_NNN_late.pt, which only Blend all reads; a preview that is the same as
+    pins (the usual case) isn't stored a second time."""
+    d = wd._run_dir("take1")
+    late = {"5": [torch.full((1, 2, 3, 1, 1), 9.0)]}
+    wd._write_window(d, 1, _win(3, 1.0, late=late))
+    assert sorted(os.listdir(d)) == ["window_001.pt", "window_001_late.pt"]
+    raw = torch.load(wd._win_path(d, 1), weights_only=True)
+    assert "late" not in raw and raw["preview"][0].numel() == 0 and raw["preview_is_pins"] == [True]
+    _restart()
+    w = wd._read_window(d, 1)
+    assert torch.equal(w["preview"][0], w["pins"][0]) and "late" not in w
+    assert torch.equal(wd._read_late(d, 1, w)["5"][0], late["5"][0])
+
+    wd._write_window(d, 1, _win(3, 2.0, preview=torch.zeros(1, 2, 3, 1, 1)))    # a re-roll without later steps
+    assert os.listdir(d) == ["window_001.pt"]
+    raw = torch.load(wd._win_path(d, 1), weights_only=True)
+    assert "preview_is_pins" not in raw and raw["preview"][0].eq(0).all()     # a different preview is kept
+    _restart()
+    w = wd._read_window(d, 1)
+    assert w["st"][0].eq(2).all() and w["preview"][0].eq(0).all() and wd._read_late(d, 1, w) is None
+
+
+def test_a_late_file_from_another_save_is_ignored(out_dirs):
+    d = wd._run_dir("take1")
+    wd._write_window(d, 1, _win(3, 1.0, late={"5": [torch.ones(1, 2, 3, 1, 1)]}))
+    torch.save({"tag": "another save", "late": {"5": [torch.zeros(1)]}}, wd._late_path(d, 1))
+    assert wd._read_late(d, 1, wd._read_window(d, 1)) is None
+
+
+def test_windows_saved_before_1_2_still_load(out_dirs):
+    d = wd._run_dir("take1")
+    old = _win(3, 1.0, late={"5": [torch.full((1, 2, 3, 1, 1), 9.0)]}, preview=torch.full((1, 2, 3, 1, 1), 4.0))
+    torch.save(old, wd._win_path(d, 1))
+    w = wd._read_window(d, 1)
+    assert "late" not in w and w["late_inline"] and w["preview"][0].eq(4).all()    # later steps not kept in RAM
+    assert wd._read_late(d, 1, w)["5"][0].eq(9).all()
+
+
+def test_each_window_file_is_read_once(out_dirs, monkeypatch):
+    """P2 (c): the take's windows stay in RAM while their files stay the same."""
+    d = wd._run_dir("take1")
+    for t in (1, 2):
+        wd._write_window(d, t, _win(3, t))
+    _restart()
+    reads, real = [], torch.load
+    monkeypatch.setattr(torch, "load", lambda p, *a, **k: reads.append(os.path.basename(p)) or real(p, *a, **k))
+    for _ in range(3):
+        wd._read_window(d, 1)
+        wd._read_window(d, 2)
+    assert reads == ["window_001.pt", "window_002.pt"]
+
+    p = wd._win_path(d, 2)
+    torch.save(_win(3, 5.0), p)                                    # changed by something else: read again
+    stamp = os.stat(p).st_mtime_ns + 10 ** 9
+    os.utime(p, ns=(stamp, stamp))
+    assert wd._read_window(d, 2)["st"][0].eq(5).all() and reads[-1] == "window_002.pt"
+
+    wd._drop_from(d, 2)
+    with pytest.raises(FileNotFoundError):
+        wd._read_window(d, 2)
+    other = wd._run_dir("take2")
+    wd._write_window(other, 1, _win(3, 1.0))
+    assert list(wd._CACHE) == [wd._win_path(other, 1)]          # one take in RAM at a time
+
+
+def test_director_presses_only_read_new_windows(out_dirs, monkeypatch):
+    for _ in range(3):
+        _direct("approve")
+    reads, real = [], torch.load
+    monkeypatch.setattr(torch, "load", lambda p, *a, **k: reads.append(os.path.basename(p)) or real(p, *a, **k))
+    _direct("approve")                                              # puts windows 1-3 back: all in RAM already
+    assert reads == []
+    _restart()
+    _direct("approve")
+    assert reads == ["window_001.pt", "window_002.pt", "window_003.pt"]
+
+
+@pytest.mark.parametrize("fmt", ["1.2", "1.1"])
+def test_blend_all_from_a_later_step(out_dirs, fmt):
+    """keep_late_steps: Blend all at a higher switch_step starts each window from its saved step, read from
+    window_NNN_late.pt, or from inside the window file for a take saved before 1.2.0."""
+    api, state = _take()
+    d = wd._run_dir("take1")
+    sig = {"shapes": [list(map(int, s)) for s in api["shapes"]], "windows": api["windows"],
+           "sigmas": [round(float(x), 5) for x in api["sigmas"]], "handoff": False, "split": False,
+           "sound_first": False}
+    wd._write_meta(d, {"sig": sig, "k": 2, "total": 3, "approved": 3, "pending": 0, "rerolls": {}, "blended": False})
+    for t, own in enumerate([[0, 1, 2, 3, 4], [5, 6], [7, 8]], 1):    # made at switch_step 2, step 3 kept
+        full = torch.ones(1, 24, len(own), 2, 2)
+        save = {"idx": [own], "st": [full], "pins": [full], "preview": [full], "pass": t,
+                "late": {"3": [full * 10 * t]}}
+        if t == 1:
+            save["key"] = save["cap"] = torch.zeros(1, 24, 1, 2, 2)
+        if fmt == "1.2":
+            wd._write_window(d, t, save)
+        else:
+            torch.save(save, wd._win_path(d, t))
+    _restart()
+    api.update(k=3, executor=lambda guider, sig, args, cb, noise, latent, mask, disable: noise.clone(), guider=None,
+               pass_args=hw._pass_args, progress=lambda: None, disable_pbar=True, nscale=1.0, denoise_mask=None,
+               handoff=False)
+    out = wd.run_directed({"run_name": "take1", "action": "blend", "window": 1, "new_seed": False}, api, state)
+    sk = float(api["sigmas"][3])                    # the blend's starting noise: st / sigma (the latent is all 0)
+    assert torch.allclose(out[0, 0, :, 0, 0], torch.tensor([10.0] * 5 + [20.0] * 2 + [30.0] * 2) / sk)
+    assert wd._read_meta(d)["blended"] is True
