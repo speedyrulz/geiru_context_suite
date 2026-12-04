@@ -20,6 +20,7 @@ Windows' keystone attention can be on the same model) and its own name for the c
 import logging
 import math
 import re
+import sys
 import types
 
 import torch
@@ -116,6 +117,40 @@ def _under_sparse(override):
     except Exception:
         under = None
     return True, under
+
+
+def _override_reaches(attn):
+    """Whether the attention function H3's forward calls hands the call to an optimized_attention_override in
+    transformer_options, as ComfyUI's wrap_attn does. That's how the stock blocks get the balance. Checked with a tiny
+    call whose override answers without attending."""
+    fn = getattr(sys.modules.get(type(attn).__module__), "optimized_attention", None)
+    fn = fn or comfy_attention.optimized_attention
+    came = []
+
+    def probe(func, q, *args, **kwargs):
+        came.append(True)
+        return q
+
+    q = torch.zeros(1, 1, 1, 8)
+    try:
+        fn(q, q, q, 1, mask=None, skip_reshape=True, transformer_options={"optimized_attention_override": probe})
+    except Exception:
+        pass
+    return bool(came)
+
+
+def _override_fits(attn):
+    """The parts of an H3 attention block the override way reads."""
+    return isinstance(getattr(attn, "heads", None), int) and isinstance(getattr(attn, "head_dim", None), int)
+
+
+def _copy_fits(attn):
+    """Whether this engine's copy of H3's attention forward fits this block and this ComfyUI: the block has the parts
+    it uses, and comfy_kitchen has the fused norm + rope it calls."""
+    if not _override_fits(attn) or not all(hasattr(attn, n) for n in ("qkv_proj", "q_norm", "k_norm", "out_proj")):
+        return False
+    ck = getattr(comfy.quant_ops, "ck", None)
+    return all(callable(getattr(ck, n, None)) for n in ("rms_rope_split_half_", "rms_rope_split_half"))
 
 
 def _flat(out, into=None):
@@ -237,8 +272,9 @@ def _held_video_latents(denoise_mask, latent_t):
 
 def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chunks=0, patch_key=KEY,
                            who=WHO):
-    """Put keystone attention on model patcher m (already a clone), on blocks `chosen`. Returns m, or None (and m
-    is left as it was) when the model isn't MiniMax H3.
+    """Put keystone attention on model patcher m (already a clone), on blocks `chosen`. Returns m, or None (m is
+    left as it was, and the console says why) when the model isn't MiniMax H3 or neither way of getting at q, k and v
+    fits this ComfyUI.
     anchors_fn(lt): the latents that are keystones on this model call, as indexes into its lt video latents
     (negative counts from the back), or None = off for this call. anchors_fn(None) is asked first, as a quick on/off
     check.
@@ -247,6 +283,7 @@ def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chu
     diffusion_model = m.get_model_object("diffusion_model")
     h3_blocks = getattr(diffusion_model, "blocks", None)
     if not h3_blocks or not hasattr(h3_blocks[0], "attn") or not hasattr(h3_blocks[0].attn, "qkv_proj"):
+        print(f"[{who}] model doesn't look like MiniMax H3, so the balance isn't added")
         return None
     b = float(balance)
     stats = {"logged": False}
@@ -385,8 +422,6 @@ def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chu
             except Exception as exc:
                 logging.warning("[%s] could not keep its blocks off sparse attention: %s", who, exc)
         return executor(x, timestep, context, transformer_options, *args, **kwargs)
-
-    m.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, patch_key, wrapper)
 
     def indices(topts, seq_len, device):
         state = topts.get(patch_key)
@@ -533,10 +568,38 @@ def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chu
             log_shares(blk, ki, pK, new_pK, pC, sh - new_pK)
         return _flat(out, into)
 
-    # 3) this node's own attention forward on its blocks. It replaces whatever attention forward is there (H3's,
-    #    Kijai's low VRAM or Sage patches, ...), but only acts on calls where the balance applies; every other call
-    #    goes to that previous forward untouched. Takes the input as a tensor or as Kijai's one-item list.
-    def make_forward(prev, blk, stock):
+    def chunks(attn, topts):
+        # head groups keep the memory down (heads are independent, so the result is the same);
+        # this node's head_chunks, or on auto (0) Kijai's low VRAM head_chunks when it's set
+        return max(1, min(int(head_chunks) or int(topts.get("minimax_head_chunks", 4) or 4), attn.heads))
+
+    def attend(attn, q, k, v, ki, ci, blk, route, own, n, out):
+        """The balanced attention of one block, one head group at a time: q, k, v [1, heads, s, head_dim] -> written
+        into out [s, heads * head_dim]."""
+        if route == "flash" and not _has_flash(q):
+            route = "own"
+        hd = attn.head_dim
+
+        def run(a, z):
+            return balanced(q[:, a:z], k[:, a:z], v[:, a:z], ki, ci, blk, route, own, into=out[:, a * hd:z * hd])
+
+        def put(a, z, o):
+            if o is not None:               # None: balanced() wrote it straight into out
+                out[:, a * hd:z * hd] = o.squeeze(0)
+
+        _by_head_groups(run, put, [attn.heads // n + (1 if i < attn.heads % n else 0) for i in range(n)],
+                        heads=attn.heads, who=who)
+
+    # 3) on each chosen block, a forward that only acts on calls where the balance applies; every other call goes to
+    #    the forward that was there before, untouched. Two ways to get at the block's q, k and v:
+    #    - "override", on H3's own forward: H3's forward runs as it is, and its one attention call comes to this
+    #      engine through ComfyUI's attention override, set for that call only (an override that was already there
+    #      still does the attention passes). Nothing of H3's forward is copied, so a change upstream in how H3 builds
+    #      q, k and v carries over.
+    #    - "copy", on a forward another node put there (Kijai's low VRAM or Sage patches, ...), which may not go
+    #      through ComfyUI's attention: this engine's own copy of H3's forward makes q, k and v. Takes the input as a
+    #      tensor or as Kijai's one-item list.
+    def make_forward(prev, blk, stock, path, copy_ok):
         prev_fn = getattr(prev, "__func__", prev)
         prev_sage = "sage" in getattr(prev_fn, "__name__", "").lower()                 # Kijai's Sage patch
         through_comfy = stock or bool(getattr(prev_fn, "_uses_optimized_attention", False))  # H3's own / low VRAM
@@ -571,25 +634,46 @@ def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chu
             default = getattr(comfy_attention.optimized_attention, "__name__", "")
             if not picked and default == "attention_sage":
                 return "sage", own
-            # ComfyUI on its PyTorch attention: one pass on the flash kernel where PyTorch has it (the forward
-            # below checks), otherwise the same two passes as any other attention
+            # ComfyUI on its PyTorch attention: one pass on the flash kernel where PyTorch has it (attend()
+            # checks), otherwise the same two passes as any other attention
             return ("flash" if not picked and default == "attention_pytorch" else "own"), own
 
-        def forward(self, x, rope_freqs=None, transformer_options=None):
-            if transformer_options is None:
-                transformer_options = {}
-            topts = transformer_options if isinstance(transformer_options, dict) else {}
-            state = topts.get(patch_key)
-            if not state or not state.get("on", True) or state.get("key") is None:
-                return prev(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
-            xt = x[0] if isinstance(x, list) else x
-            s_len = xt.shape[0]
-            idx = indices(topts, s_len, xt.device)
-            if idx is None:
-                return prev(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
+        def through_override(self, x, rope_freqs, topts, idx):
+            """H3's own forward, with this call's attention done here. -> (its output, whether the attention came)."""
+            ki, ci = idx
+            route, own = how(self, topts)
+            n = chunks(self, topts)
+            before = topts.get("optimized_attention_override")
+            if before is not None:
+                sparse, under = _under_sparse(before)
+                if sparse:
+                    before = under
+            s_len, dtype, device = x.shape[0], x.dtype, x.device
+            shape = (1, self.heads, s_len, self.head_dim)
+            came = []
+
+            def override(func, q, k, v, heads, mask=None, **kw):
+                if (came or mask is not None or not kw.get("skip_reshape") or kw.get("skip_output_reshape")
+                        or not all(torch.is_tensor(t) and tuple(t.shape) == shape for t in (q, k, v))):
+                    # not the call this was set up for: the attention it would have had
+                    if before is not None:
+                        return before(func, q, k, v, heads, mask=mask, **kw)
+                    pf = getattr(getattr(self, "comfy_attention", None), "function", None)
+                    return (pf or func)(q, k, v, heads, mask=mask, **kw)
+                came.append(True)
+                out = torch.empty((s_len, self.heads * self.head_dim), dtype=dtype, device=device)
+                attend(self, q, k, v, ki, ci, blk, route, own, n, out)
+                return out.unsqueeze(0)
+
+            y = prev(x, rope_freqs=rope_freqs, transformer_options={**topts, "optimized_attention_override": override})
+            return y, bool(came)
+
+        def with_copy(self, x, rope_freqs, topts, idx):
+            """This engine's copy of H3's attention forward, with the balanced attention in it."""
             if isinstance(x, list):
                 x = x.pop()                                          # Kijai's low VRAM block hands h over in a list
             ki, ci = idx
+            s_len = x.shape[0]
             device, dtype = x.device, x.dtype
             q, k, v = self.qkv_proj(x).split(self.heads * self.head_dim, dim=-1)
             del x
@@ -614,30 +698,45 @@ def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chu
             q = q.transpose(0, 1).unsqueeze(0)
             k = k.transpose(0, 1).unsqueeze(0)
             v = v.transpose(0, 1).unsqueeze(0)
-            # head groups keep the memory down (heads are independent, so the result is the same);
-            # this node's head_chunks, or on auto (0) Kijai's low VRAM head_chunks when it's set
-            n = max(1, min(int(head_chunks) or int(topts.get("minimax_head_chunks", 4) or 4), self.heads))
             route, own = how(self, topts)
-            if route == "flash" and not _has_flash(q):
-                route = "own"
             out = torch.empty((s_len, self.heads * self.head_dim), dtype=dtype, device=device)
-            hd = self.head_dim
-
-            def run(a, b):
-                return balanced(q[:, a:b], k[:, a:b], v[:, a:b], ki, ci, blk, route, own,  # noqa: F821 (runs before the del below)
-                                into=out[:, a * hd:b * hd])
-
-            def put(a, b, o):
-                if o is not None:           # None: balanced() wrote it straight into out
-                    out[:, a * hd:b * hd] = o.squeeze(0)
-
-            _by_head_groups(run, put, [self.heads // n + (1 if i < self.heads % n else 0) for i in range(n)],
-                            heads=self.heads, who=who)
+            attend(self, q, k, v, ki, ci, blk, route, own, chunks(self, topts), out)
             del q, k, v
             return self.out_proj(out)
+
+        def forward(self, x, rope_freqs=None, transformer_options=None):
+            if transformer_options is None:
+                transformer_options = {}
+            topts = transformer_options if isinstance(transformer_options, dict) else {}
+            state = topts.get(patch_key)
+            if not state or not state.get("on", True) or state.get("key") is None:
+                return prev(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
+            xt = x[0] if isinstance(x, list) else x
+            idx = indices(topts, xt.shape[0], xt.device)
+            if idx is None:
+                return prev(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
+            if path == "override" and not isinstance(x, list) and not stats.get("missed"):
+                y, came = through_override(self, x, rope_freqs, topts, idx)
+                if came:
+                    return y
+                stats["missed"] = True
+                if not copy_ok:
+                    logging.warning("[%s] H3's attention on block %s didn't come through ComfyUI's attention "
+                                    "override (another node may have replaced it), and this pack's copy of H3's "
+                                    "attention doesn't fit this ComfyUI: the balance is off until ComfyUI restarts",
+                                    who, blk)
+                    return y
+                logging.warning("[%s] H3's attention on block %s didn't come through ComfyUI's attention override "
+                                "(another node may have replaced it): using this pack's copy of H3's attention "
+                                "forward instead", who, blk)
+                del y
+            if not copy_ok:
+                return prev(x, rope_freqs=rope_freqs, transformer_options=transformer_options)
+            return with_copy(self, x, rope_freqs, topts, idx)
         return forward
 
-    others = set()
+    plan, others, skipped = [], set(), []
+    can_override = None
     for i in chosen:
         if i >= len(h3_blocks):
             continue
@@ -645,11 +744,31 @@ def add_keystone_attention(m, balance, chosen, anchors_fn, whole=False, head_chu
         key_name = f"diffusion_model.blocks.{i}.attn.forward"
         prev = m.object_patches.get(key_name)
         stock = prev is None
+        copy_ok = _copy_fits(attn)
+        if stock:
+            if can_override is None:
+                can_override = _override_reaches(attn)
+            path = "override" if can_override and _override_fits(attn) else ("copy" if copy_ok else None)
+            prev = types.MethodType(type(attn).forward, attn)
+        else:
+            path = "copy" if copy_ok else None
+        if path is None:
+            skipped.append(i)
+            continue
         if not stock:
             others.add(getattr(getattr(prev, "__func__", prev), "__name__", "patch"))
-        else:
-            prev = types.MethodType(type(attn).forward, attn)
-        m.add_object_patch(key_name, types.MethodType(make_forward(prev, i, stock), attn))
+        plan.append((key_name, attn, prev, i, stock, path, copy_ok))
+    if skipped:
+        why = ("ComfyUI's attention doesn't take an attention override here, and this pack's copy of H3's "
+               "attention forward doesn't fit this ComfyUI (update the pack)")
+        if not plan:
+            print(f"[{who}] {why}, so the balance isn't added")
+            return None
+        print(f"[{who}] blocks {_ranges(skipped)} left without the balance: {why}")
+
+    m.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, patch_key, wrapper)
+    for key_name, attn, prev, i, stock, path, copy_ok in plan:
+        m.add_object_patch(key_name, types.MethodType(make_forward(prev, i, stock, path, copy_ok), attn))
     if others:
         print(f"[{who}] sits on top of the attention patch already on those blocks ({', '.join(sorted(others))}); "
               f"it takes over only where the balance applies")

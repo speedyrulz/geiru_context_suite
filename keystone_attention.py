@@ -102,8 +102,7 @@ class GeiruKeystoneAttention:
 
         m = add_keystone_attention(model.clone(), float(balance), chosen, anchors, whole=whole,
                                    head_chunks=int(head_chunks or 0), patch_key=KEY, who=WHO)
-        if m is None:
-            print(f"[{WHO}] model doesn't look like MiniMax H3 - passing through")
+        if m is None:                                       # not H3, or this ComfyUI doesn't fit (it said why)
             return (model,)
         return (m,)
 

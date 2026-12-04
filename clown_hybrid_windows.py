@@ -1221,10 +1221,9 @@ class H3ClownHybridWindows:
                 if _h.capstone is not None and lt == _h.ka_len + 1:
                     out.append(lt - 1)               # window 1's capstone, tacked on the back (locked)
                 return out
-            with_ka = add_keystone_attention(m, float(balance), ka_blocks, anchors, whole=ka_whole,
-                                             head_chunks=int(head_chunks or 0), patch_key=KA_KEY, who=KA_WHO)
-            if with_ka is None:
-                print(f"[{KA_WHO}] model doesn't look like MiniMax H3 - keystone attention not added")
+            # None: not H3, or this ComfyUI doesn't fit; it says why, and m is left without it
+            add_keystone_attention(m, float(balance), ka_blocks, anchors, whole=ka_whole,
+                                   head_chunks=int(head_chunks or 0), patch_key=KA_KEY, who=KA_WHO)
         if handler.back_capstone:
             m.set_model_unet_function_wrapper(_make_capstone_wrapper(handler, m.model_options.get("model_function_wrapper")))
         cw.create_prepare_sampling_wrapper(m)
