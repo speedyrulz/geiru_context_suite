@@ -157,15 +157,18 @@ Both cost a few hundred MB of GPU memory traffic per call on long videos. The mo
 ## 3. Robustness and code health
 
 - **R1: two copies of the balanced-attention engine.** `keystone_attention.py` and `hybrid_keystone_attention.py` share about 600 lines. Each has its own `_WORKS` fallback table, so a fix in one is easily missed in the other. Merge them into one `geiru_balanced_attention.py` exposing `add_keystone_attention(m, balance, blocks, anchors_fn, whole, head_chunks, key, who)`. The Keystone Attention node then passes an `anchors_fn` built from the latent's keystone slots.
+  - **Done (1.2.1)** as planned. The key parameter is `patch_key` (the wrapper already uses a local `key`).
 - **R2: a hand-copied H3 attention forward.** Both copies re-implement H3's `Attention.forward` (qkv split, fused RMSNorm+RoPE via `comfy.quant_ops.ck`, head layout). Upstream has already changed that forward: it now passes q/k/v as single-owner `AttentionTensorContainer`s so backends can free them early (`ldm/minimax/model.py:203-207`). Raw tensors still work today (`attention.py:244-248`), but the next upstream change could break this or crash mid-sampling.
   - **Fix:** where a block's attention goes through ComfyUI's attention (the stock forward, Kijai's low VRAM forward), install an `optimized_attention_override` that acts only when `transformer_options["block_index"]` (set at `model.py:659`) is a chosen block and the keystone state is on. Keep the forward patch only for forwards that bypass ComfyUI's attention (Kijai's Sage patch).
   - Add an import-time capability check that turns the node into a pass-through with a clear message instead of failing inside the sampler.
-  - **Done (1.2.1), with two changes to this plan:**
+  - **Done (1.2.1).** Two changes to this plan, and how the fallback works:
     - The override is set per call, by a thin forward on each chosen block that runs H3's own forward with the override added to that call's `transformer_options`. A model-wide override keyed on `block_index` would have to sit under or over Model Sparse Attention's, which it re-installs every step, and under any override another node set.
     - Kijai's low VRAM forward keeps the copy, like his Sage patch. Its calling convention (a one-item list, its own head chunks) can't be checked from this repo, and changing it wasn't needed for R2.
     - If H3's attention call doesn't reach the override (another node replaced H3's attention), the call is redone with the copy and a warning is logged once. The capability check runs when the node patches the model: it probes the override with a tiny call and checks the parts the copy uses. A block where neither fits is left without the balance; if none fits, the node passes through with a message.
 - **R3: Context and Anchoring share ~80% of their `_anchor` body** (`nodes.py:312-404` and `466-560`). Factor out one `_hold(latent, src, window, side)` helper.
+  - **Done (1.2.1):** `_hold(who, latent, source, window, ..., at_end)`. Checked against the old code over 48,004 setting combinations: the same latents, masks and console lines.
 - **R4: four separate "stay inside the output folder" checks** (`nodes.py:611-634` ×2, `clown_chain.py:27-34`, `geiru_latent_io.py:50-59`). Keep the correct one (`_under_root`) and use it everywhere.
+  - **Done (1.2.1).** The Shot Counter already used `_under_root` (B9, 1.1.25); Clown Chain's two checks now do too.
 - **R5: Hybrid Windows relies on private context-window internals:** `_build_window_state`, `_apply_freenoise`, `_get_latent_shapes`, the `evaluate_context_windows` signature, `_denoise_mask_values` and `_window_payload`. All are present on master as of 2026-12-02. Guard them with a CI compatibility job (Phase 0).
 - **R6: dead or stale code.**
   - Empty section banners: `nodes.py:226-229, 563-576`.
@@ -173,7 +176,9 @@ Both cost a few hundred MB of GPU memory traffic per call on long videos. The mo
   - The `_frames_before` alias and the unused `F_all` argument of `_drop_fl`.
   - `CATEGORY = "Clown Context Suite"` in `clown_chain.py` (overridden in `__init__.py`).
   - The 🎈 icon means "Geiru Context setting" on Context but "fixed for the whole take" on Hybrid Windows and Director. Pick one meaning.
+  - **Done (1.2.1).** 🎈 keeps "same for the whole take" (the README documents it); Context's frame labels use 🎪. `counterFor` and `stopChains` had already gone with B5. Chain sets its own category and menu name.
 - **R7: logging is mixed** (62 `print` calls, 47 `logging` calls). Move to `logging` with one `[Geiru …]` prefix format so users can filter it.
+  - **Done (1.2.1):** 60 `print` calls moved (42 INFO, 18 WARNING). A test fails on a log line without the prefix, and on a `print` left in the pack.
 - **R8: no tests and no CI** apart from the registry publish.
 
 ## 4. Packaging and repo

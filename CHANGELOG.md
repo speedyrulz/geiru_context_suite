@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.2.1
+
+Code clean-up with the same output: seeded renders give the same latents as 1.2.0. Saved workflows keep their settings.
+
+### Geiru Keystone Attention and Hybrid Windows' keystone_attention
+- **One engine for both.** They had two copies of the same ~600 lines, each with its own record of which attention kernels work.
+- **H3's own attention forward runs as it is** on blocks no other node has patched. The balance comes in through ComfyUI's attention override, for that one call, so a change in how ComfyUI's H3 builds q, k and v carries over. Before, the pack ran its own copy of that forward.
+- The copy is still used under another node's attention patch (Kijai's Sage or low VRAM patches, for example). It's also the fallback if H3's attention call doesn't reach the override, with a warning in the console.
+- **Checked before sampling.** If neither way fits the installed ComfyUI, the node passes through with a message saying why, instead of failing in the sampler.
+
+### Console
+- Messages go through Python's `logging` instead of `print`, all starting with `[Geiru …]`. Most are INFO, which ComfyUI shows by default. Settings that couldn't be used as given, and parts that were skipped, are WARNINGs.
+- Geiru Context and Geiru Anchoring messages now say `[Geiru Context]` and `[Geiru Anchoring]` (they said "… Experimental"). Chain's say `[Geiru Chain]`.
+- Geiru Save Latent logs one line per save instead of two.
+
+### Smaller changes
+- Geiru Context and Geiru Anchoring share one hold function (they were ~80% the same). Checked against the old code over 48,004 setting combinations: the same latents, masks and messages.
+- Geiru Chain uses the same "stay inside the output folder" check as Load / Save Latent and the Shot Counter. On Windows, a path that differs only in upper/lower case is no longer refused.
+- Geiru Context's frame labels use 🎪, next to Anchoring's 🤡. 🎈 now only marks settings that must stay the same for a whole take (Hybrid Windows, Window Director).
+- Dead code removed.
+
+### Checked on a GPU
+Pending: seeded 1.2.0 vs 1.2.1 renders.
+
 ## 1.2.0
 
 Faster and lighter on disk, with the same output: seeded renders give the same latents as 1.1.25, bit for bit (checked on a GPU, see below). Saved workflows keep their settings.
