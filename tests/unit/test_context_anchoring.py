@@ -154,6 +154,22 @@ def test_context_keeps_existing_mask(shots):
     assert vm[:, :, :7].eq(0).all() and vm[:, :, 7:].eq(0.5).all()
 
 
+def test_overlap_messages(capsys):
+    """B13: an overlap shortened to fit a short clip used to be reported as "doesn't start on a block boundary"."""
+    lat = av_latent(T, A)
+    ctx(lat, av_latent(7, 37, video_offset=PREV, audio_offset=PREV))      # previous clip of 22 frames
+    out = capsys.readouterr().out
+    assert "overlap 39 is longer than the clips allow (this shot 243 frames, previous shot 22) - using 22" in out
+    assert "block boundary" not in out
+    ctx(lat, av_latent(T, A, video_offset=PREV, audio_offset=PREV), head_frames=40)
+    assert "overlap 40 doesn't start on a block boundary - using 39" in capsys.readouterr().out
+    ctx(lat, av_latent(T, A, video_offset=PREV, audio_offset=PREV))
+    assert "overlap" not in capsys.readouterr().out
+    anc(av_latent(7, 37), av_latent(T, A, video_offset=PREV, audio_offset=PREV))      # this shot of 22 frames
+    assert "overlap 39 is longer than the clips allow (this shot 22 frames, source 243) - using 22" in \
+        capsys.readouterr().out
+
+
 def test_context_shorter_previous_clip():
     """Previous clip of 124 frames (37 latents, 207 audio steps): its last 39 frames are latents 25..36."""
     lat = av_latent(T, A)

@@ -35,13 +35,16 @@ def _ramp(latent, strength, skip_first, shape):
     masks = _carry_masks(latent, list(parts), packed, vi)
     vm = masks[vi]
     if vm.shape != video.shape:
-        return latent, {}
+        return latent, {}, (f"the noise mask {tuple(vm.shape)} doesn't match the video latent {tuple(video.shape)}: "
+                            "check what's wired between Geiru Context and here")
     T = int(video.shape[2])
     held = [t for t in range(T) if float(vm[:, :, t:t + 1].max()) < 0.5]
-    if skip_first and held and held[0] == 0:
-        held = held[1:]
     if not held:
-        return latent, {}
+        return latent, {}, "nothing held (first shot, or no Geiru Context before it)"
+    if skip_first and held[0] == 0:
+        held = held[1:]
+        if not held:
+            return latent, {}, "only latent 0 is held, and skip_first leaves it alone"
     n = len(held)
     vm = vm.clone()
     originals = dict(latent.get("clown_keyframe_originals") or {})
@@ -58,7 +61,7 @@ def _ramp(latent, strength, skip_first, shape):
     masks[vi] = vm
     out = _pack(latent, parts, masks, packed, WHO)
     out["clown_keyframe_originals"] = originals
-    return out, values
+    return out, values, ""
 
 
 class H3ClownContextNoise:
@@ -96,9 +99,9 @@ class H3ClownContextNoise:
         if isinstance(latent, dict) and latent.get("geiru_protection", True) is False:
             print(f"[{WHO}] degradation protection is off on Geiru Context - latent passed through")
             return (latent, model)
-        out, values = _ramp(latent, strength, bool(skip_first), fade)
+        out, values, why = _ramp(latent, strength, bool(skip_first), fade)
         if not values:
-            print(f"[{WHO}] nothing held (first shot?) - latent passed through")
+            print(f"[{WHO}] {why or 'nothing to add noise to'} - latent passed through")
             return (latent, model)
         print(f"[{WHO}] held latents get part of the current noise: {values} (fading to clean at the join)"
               + ("" if model is not None else " - plug the model through to put the real ones back"))

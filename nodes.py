@@ -88,6 +88,16 @@ def _aligned_overlap(overlap, clip_frames):
     return max(0, min(f, clip_frames))
 
 
+def _overlap_note(requested, used, aligned_to, this_frames, other_frames, other="previous shot"):
+    """Why the overlap used isn't the one asked for: a clip too short for it, or a start off a block boundary.
+    aligned_to: the clip whose block grid the overlap is aligned to (see _aligned_overlap)."""
+    aligned = int(requested) - ((int(requested) - int(aligned_to)) % BLOCK)
+    if used < aligned:
+        return (f"overlap {requested} is longer than the clips allow (this shot {this_frames} frames, {other} "
+                f"{other_frames}) - using {used}")
+    return f"overlap {requested} doesn't start on a block boundary - using {used}"
+
+
 def _drop_blocks(drop_frames):
     """drop_frames -> whole 17-frame blocks to drop. Old workflows saved a True/False switch here."""
     if isinstance(drop_frames, bool):
@@ -338,7 +348,7 @@ class H3ClownContextExperimental:
         Lt, Ls = _frames_of(T), _frames_of(Ts)
         F_all = min(_aligned_overlap(head_frames, Ls), Lt, Ls)
         if F_all != int(head_frames):
-            print(f"[{who}] overlap {head_frames} doesn't start on a block boundary - using {F_all}")
+            print(f"[{who}] {_overlap_note(head_frames, F_all, Ls, Lt, Ls)}")
         kf, kb = _drop_fl(drop_last, drop_first, F_all, who)
         F = F_all - BLOCK * (kf + kb)          # held frames
         n = _latents_in(F_all) - 5 * (kf + kb)  # held latents
@@ -492,7 +502,7 @@ class H3BlockTailAnchorExperimental:
         Lt, Ls = _frames_of(T), _frames_of(Ts)
         F_all = min(_aligned_overlap(tail_frames, Lt), Lt, Ls)
         if F_all != int(tail_frames):
-            print(f"[{who}] overlap {tail_frames} doesn't start on a block boundary - using {F_all}")
+            print(f"[{who}] {_overlap_note(tail_frames, F_all, Lt, Lt, Ls, 'source')}")
         kf, kb = _drop_fl(drop_last, drop_first, F_all, who)
         F = F_all - BLOCK * (kf + kb)
         n = _latents_in(F_all) - 5 * (kf + kb)
