@@ -256,3 +256,20 @@ def test_stub_attention_and_layout_match_upstream():
         assert stub_model.PackedLayout(*args).segments == h3.PackedLayout(*args).segments
         assert stub_model.PackedLayout(*args).seq_len == h3.PackedLayout(*args).seq_len
 
+
+
+def test_first_added_wrapper_runs_outermost():
+    """The merged Keystone restore (P4) applies its layers in the order separate wrappers ran: this order."""
+    import comfy.patcher_extension as pe
+    seen = []
+
+    def wrap(name):
+        def w(executor, *args, **kwargs):
+            seen.append(name + " in")
+            out = executor(*args, **kwargs)
+            seen.append(name + " out")
+            return out
+        return w
+
+    pe.WrapperExecutor.new_executor(lambda: seen.append("sample"), [wrap("first"), wrap("second")]).execute()
+    assert seen == ["first in", "second in", "sample", "second out", "first out"]

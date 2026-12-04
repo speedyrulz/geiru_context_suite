@@ -27,8 +27,16 @@ import comfy.utils
 from .nodes import _split, _carry_masks, _pack, _has_samples, _frames_of, NestedTensor
 
 
+RESTORE_KEY = "clown_keystone_restore"
+
+
 def _restore_wrapper(originals, who):
-    """OUTER_SAMPLE wrapper: after sampling, put the latents Keystone replaced back into the output."""
+    """OUTER_SAMPLE wrapper: after sampling, put the latents Keystone replaced back into the output.
+    originals: {slot: latent}, or a list of (originals, who) layers, one per node, in the order the nodes ran. The
+    output is unpacked, cloned and packed once for all of them. The layers go back in the order separate wrappers
+    did (ComfyUI runs the first-added wrapper outermost): the last node's first, the first node's last."""
+    layers = list(originals) if isinstance(originals, list) else [(originals, who)]
+
     def wrapper(executor, *args, **kwargs):
         out = executor(*args, **kwargs)
         try:
@@ -36,18 +44,23 @@ def _restore_wrapper(originals, who):
             multi = shapes is not None and len(shapes) > 1
             parts = [p.clone() for p in comfy.utils.unpack_latents(out, shapes)] if multi else [out.clone()]
             v = parts[0]
-            done = []
-            for slot, t in originals.items():
-                if v.ndim == 5 and slot < v.shape[2] and t.shape[1] == v.shape[1] and t.shape[3:] == v.shape[3:]:
-                    v[:, :, slot:slot + 1] = t.to(device=v.device, dtype=v.dtype)
-                    done.append(slot)
+            notes = []
+            for orig, name in reversed(layers):
+                done = []
+                for slot, t in orig.items():
+                    if v.ndim == 5 and slot < v.shape[2] and t.shape[1] == v.shape[1] and t.shape[3:] == v.shape[3:]:
+                        v[:, :, slot:slot + 1] = t.to(device=v.device, dtype=v.dtype)
+                        done.append(slot)
+                if done:
+                    notes.append(f"[{name}] put the original latent(s) {done} back into the output")
             parts[0] = v
             out = comfy.utils.pack_latents(parts)[0] if multi else parts[0]
-            if done:
-                print(f"[{who}] put the original latent(s) {done} back into the output")
+            for note in notes:
+                print(note)
         except Exception as e:  # never lose a finished render over this
             print(f"[{who}] couldn't restore the original latent ({e}); output left as sampled")
         return out
+    wrapper._geiru_layers = layers
     return wrapper
 
 
@@ -111,12 +124,19 @@ def _set_tack(model, lat, start, who):
 
 
 def _add_restore(model, latent, who):
+    """The model with this node's restore added. Context Noise, Keystone and Late Lock each add one; they're kept in
+    a single wrapper, so the output is unpacked, cloned and packed once instead of once per node."""
     originals = latent.get("clown_keyframe_originals") if isinstance(latent, dict) else None
     if model is None or not originals:
         return model
     m = model.clone()
-    m.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, "clown_keystone_restore",
-                           _restore_wrapper(originals, who))
+    outer = comfy.patcher_extension.WrappersMP.OUTER_SAMPLE
+    old = list(m.get_wrappers(outer, RESTORE_KEY))
+    layers = [(originals, who)]
+    if all(hasattr(w, "_geiru_layers") for w in old):
+        layers = [layer for w in old for layer in w._geiru_layers] + layers
+        m.remove_wrappers_with_key(outer, RESTORE_KEY)
+    m.add_wrapper_with_key(outer, RESTORE_KEY, _restore_wrapper(layers, who))
     return m
 
 

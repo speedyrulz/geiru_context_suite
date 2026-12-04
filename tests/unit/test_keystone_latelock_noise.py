@@ -384,3 +384,57 @@ def test_noise_then_keystone_keeps_both_originals():
     lat, _ = noise.H3ClownContextNoise().noise(context_output(), model=None)
     out, m = graft(lat)
     assert sorted(out["clown_keyframe_originals"]) == [0, 1, 2, 3, 4, 5]
+
+
+# ---------------------------------------------------------------- P4: one restore wrapper for all nodes
+
+def _stacked(wrappers, run):
+    """Run wrappers as ComfyUI does (WrapperExecutor: the first-added wrapper is outermost)."""
+    def call(i, *args, **kwargs):
+        if i == len(wrappers):
+            return run(*args, **kwargs)
+        return wrappers[i](lambda *a, **k: call(i + 1, *a, **k), *args, **kwargs)
+    return lambda *args, **kwargs: call(0, *args, **kwargs)
+
+
+def test_merged_restore_matches_stacked_wrappers():
+    """Layers that disagree on a slot, and one whose latent doesn't fit, come out as separate wrappers did."""
+    v, a = split(av_latent(T, A))
+    x, shapes = comfy.utils.pack_latents([v, a])
+    full = lambda val: torch.full((1, 24, 1, 4, 6), float(val))   # noqa: E731
+    layers = [({0: full(7), 2: full(8), 4: torch.zeros(1, 24, 1, 9, 9)}, "Geiru Context Noise"),
+              ({0: full(9), 4: full(10)}, "Geiru Keystone"),
+              ({1: full(11)}, "Geiru Late Lock")]
+    stacked = _stacked([kf._restore_wrapper(o, w) for o, w in layers], lambda **k: x.clone())(latent_shapes=shapes)
+    merged = kf._restore_wrapper(layers, "Geiru Late Lock")(lambda **k: x.clone(), latent_shapes=shapes)
+    assert torch.equal(merged, stacked)
+    ov, _ = comfy.utils.unpack_latents(merged, shapes)
+    assert ov[0, 0, :5, 0, 0].tolist() == [7.0, 11.0, 8.0, 3.0, 10.0]
+
+
+def test_noise_keystone_late_lock_share_one_restore(capsys):
+    """Context Noise -> Keystone -> Late Lock: one wrapper (one unpack / clone / pack) holding all three, which
+    restores exactly what the three stacked wrappers of 1.1.x did."""
+    lat, m = noise.H3ClownContextNoise().noise(context_output(), True, 1.0, "linear", False, model=make_patcher())
+    lat, m = graft(lat, model=m)
+    m, lat = kf.H3ClownLateLock().patch(m, lat, 4, kf.LOCK_SLOTS[1])
+    (w,) = wrappers_of(m, OUTER, kf.RESTORE_KEY)
+    assert [who for _, who in w._geiru_layers] == ["Geiru Context Noise", "Geiru Keystone", "Geiru Late Lock"]
+    v, a = split(av_latent(T, A, video_offset=-50.0))
+    x, shapes = comfy.utils.pack_latents([v, a])
+    stacked = [kf._restore_wrapper(o, who) for o, who in w._geiru_layers]
+    want = _stacked(stacked, lambda **k: x.clone())(latent_shapes=shapes)
+    capsys.readouterr()
+    got = w(lambda **k: x.clone(), latent_shapes=shapes)
+    assert torch.equal(got, want)
+    assert "[Geiru Context Noise] put the original latent(s)" in capsys.readouterr().out
+
+
+def test_restore_leaves_wrappers_it_did_not_make():
+    m = make_patcher()
+    foreign = lambda executor, *a, **k: executor(*a, **k)   # noqa: E731
+    m.add_wrapper_with_key(OUTER, kf.RESTORE_KEY, foreign)
+    m2 = kf._add_restore(m, {"clown_keyframe_originals": {0: torch.zeros(1)}}, "t")
+    ws = wrappers_of(m2, OUTER, kf.RESTORE_KEY)
+    assert ws[0] is foreign and len(ws) == 2
+    assert wrappers_of(m, OUTER, kf.RESTORE_KEY) == [foreign]          # the model passed in is never changed
