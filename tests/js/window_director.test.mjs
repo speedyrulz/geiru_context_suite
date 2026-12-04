@@ -22,7 +22,7 @@ beforeEach(async () => {
   await settle();
 });
 
-const busy = () => button(node, "Approve").disabled;
+const busy = () => button(node, "Run/Re-roll").disabled;    // off only while a run is out
 
 // the node fetches its status again when run_name changes: the same, from a test
 async function refresh() {
@@ -80,6 +80,59 @@ test("Direct approves window after window until every window is made", async () 
   await finish({ approved: 2, pending: 3 });
   assert.equal(app.queued, 3);
   assert.equal(busy(), false);
+  assert.ok(button(node, "Direct"));
+});
+
+test("F3: with blend_when_done, Direct presses Blend all once every window is made", async () => {
+  node.widgets.push({ name: "blend_when_done", value: true });
+  const actions = [];
+  const wrapped = api.queuePrompt;
+  api.queuePrompt = async function (...a) { actions.push(widget(node, "action").value); return wrapped.apply(this, a); };
+  try {
+    await click(button(node, "Direct"));
+    assert.match(text(node), /Directing, then Blend all/);
+    await finish({ pending: 1 });
+    await finish({ approved: 1, pending: 2 });
+    await finish({ approved: 2, pending: 3 });          // every window made: the blend goes out
+    assert.deepEqual(actions, ["approve", "approve", "approve", "blend"]);
+    assert.equal(busy(), true);
+    await finish({ approved: 3, pending: 0, blended: true });
+    assert.equal(app.queued, 4);
+    assert.equal(busy(), false);
+    assert.equal(button(node, "Direct").disabled, true);   // nothing left to do
+  } finally {
+    api.queuePrompt = wrapped;
+  }
+});
+
+test("F3: Direct on a take with every window made and blend_when_done on only blends", async () => {
+  node.widgets.push({ name: "blend_when_done", value: true });
+  status = { ...status, approved: 2, pending: 3 };
+  await refresh();
+  assert.equal(button(node, "Direct").disabled, false);
+  await click(button(node, "Direct"));
+  assert.equal(widget(node, "action").value, "reroll");   // put back after queueing
+  await finish({ approved: 3, pending: 0, blended: true });
+  assert.equal(app.queued, 1);
+  assert.equal(busy(), false);
+});
+
+test("F3: without blend_when_done, Direct stops when every window is made", async () => {
+  node.widgets.push({ name: "blend_when_done", value: false });
+  status = { ...status, approved: 2, pending: 3 };
+  await refresh();
+  assert.equal(button(node, "Direct").disabled, true);
+});
+
+test("F3: a blend that fails ends the directed take", async () => {
+  node.widgets.push({ name: "blend_when_done", value: true });
+  status = { ...status, approved: 2, pending: 3 };
+  await refresh();
+  await click(button(node, "Direct"));
+  api.emit("execution_error", { prompt_id: api.prompts.at(-1) });
+  await settle();
+  assert.equal(busy(), false);
+  assert.equal(app.queued, 1);
   assert.ok(button(node, "Direct"));
 });
 

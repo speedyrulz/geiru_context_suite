@@ -551,6 +551,10 @@ def test_director_node_needs_hybrid_windows():
         "bypass_blend": False, "keep_late_steps": False}
     assert "geiru_window_director" not in m.model_options
     assert math.isnan(wd.GeiruWindowDirector.IS_CHANGED())
+    # F3: blend_when_done is for the buttons only (an optional input, so saved workflows keep their values)
+    assert wd.GeiruWindowDirector.INPUT_TYPES()["optional"]["blend_when_done"][1]["default"] is False
+    (m3,) = wd.GeiruWindowDirector().patch(m, "take2", blend_when_done=True)
+    assert "blend_when_done" not in m3.model_options["geiru_window_director"]
 
 
 # ---------------------------------------------------------------- Window Director: a take, end to end

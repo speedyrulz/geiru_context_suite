@@ -156,7 +156,7 @@ model → Geiru Hybrid Windows → Geiru Window Director → guider / sampler �
 | **Run/Re-roll** | Makes the current window again. |
 | **Rewind to selected** | Goes back to the window you clicked and makes it again. Later windows are dropped. |
 | **Replace selected** | Once every window is made: makes only the window you clicked again, between its neighbours. Its start and the frames it hands to the next window are kept, so write the new middle to arrive there. Not window 1. |
-| **Direct** | Approves on a loop until every window is made. |
+| **Direct** | Approves on a loop until every window is made, then presses Blend all if `blend_when_done` is on. |
 | **Blend all** | Runs the blended last steps over the whole video (**Join all** with `bypass_blend` on). |
 | **Branch** | Copies this take to a new run name and carries on in the copy. Rewind or Replace there to try another way; the original take stays as it is. The copy shares the window files on disk until a window is made again. |
 | **Reset** | Clears this run's saved windows. |
@@ -172,6 +172,7 @@ The strip shows one square per window (green = approved, yellow = ready, blue = 
 | 🎈 `keep_late_steps` | Saves each window's later steps, so you can raise `switch_step` and Blend all from there without remaking windows. |
 | `bypass_blend` | Join the windows as approved, no blend. Use with `finished_handoff` on. |
 | `preview` | **this window** or **all windows so far**, for the live preview. |
+| `blend_when_done` | On: Direct also presses Blend all (or Join all) once every window is made, for a take that runs to the end on its own. |
 
 You can change a window's prompt and the protection settings between windows. Changing a 🎈 setting stops the run: set it back or press Reset.
 

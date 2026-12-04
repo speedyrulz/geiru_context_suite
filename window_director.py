@@ -753,6 +753,13 @@ class GeiruWindowDirector:
                                                   "always gives the whole video."}),
                 "action": (ACTIONS, {"default": "reroll", "tooltip": "Set by the buttons."}),
             },
+            "optional": {
+                "blend_when_done": ("BOOLEAN", {"default": False,
+                                                "tooltip": "On: once Direct has made every window, it presses Blend all "
+                                                           "(Join all with bypass_blend on) too, for a take that runs "
+                                                           "from start to finish on its own. Off: Direct stops when "
+                                                           "every window is made, so you can look first."}),
+            },
         }
 
     @classmethod
@@ -762,7 +769,7 @@ class GeiruWindowDirector:
     def patch(self, model, run_name="take1", rewind_to_window=1, new_seed_on_reroll=False, keep_late_steps=False,
               bypass_blend=False,
               preview=PREVIEWS[0],
-              action="reroll"):
+              action="reroll", blend_when_done=False):
         h = model.model_options.get("context_handler", None)
         if h is None or type(h).__name__ != "ClownContextHandler" or not hasattr(h, "switch_step"):
             raise RuntimeError(f"{WHO}: plug the model from Geiru Hybrid Windows into this node.")

@@ -7,6 +7,7 @@ import { isRun, queueRun } from "./geiru_queue.js";
 const NODE = "GeiruWindowDirector";
 const EVENT = "geiru_window_director.status";
 const DIRECT_TIP = "Approve on a loop until every window is made, or until Stop.";
+const DIRECT_BLEND_TIP = "Approve on a loop until every window is made, then Blend all (blend_when_done), or until Stop.";
 
 const CSS = `
 .gwd{display:flex;flex-direction:column;gap:6px;color:#ddd;font:12px/1.3 sans-serif;width:100%;box-sizing:border-box;padding:2px 0 4px;}
@@ -53,6 +54,7 @@ function swallow(el) {
 }
 
 const W = (node, name) => node.widgets?.find((w) => w.name === name);
+const blendWhenDone = (node) => W(node, "blend_when_done")?.value === true;
 const runName = (node) => String(W(node, "run_name")?.value ?? "take1");
 const safe = (n) => (String(n).trim().replace(/[^A-Za-z0-9\-_.]/g, "_").replace(/^[._]+|[._]+$/g, "") || "run");
 
@@ -189,7 +191,8 @@ function paint(node) {
   else if (s.blended) txt = s.joined ? `All ${total} windows joined.` : `All ${total} windows blended.`;
   else txt = `Window ${pending || Math.min(approved + 1, total)} of ${total} · ` +
              (approved ? `windows 1–${approved} approved` : "none approved yet");
-  if (g.directing) txt += " · Directing";
+  if (g.directing === "blend") txt += ` · ${W(node, "bypass_blend")?.value ? "Joining" : "Blending"}`;
+  else if (g.directing) txt += blendWhenDone(node) ? " · Directing, then Blend all" : " · Directing";
   if (s.msg && !s.blended) txt += ` · ${s.msg}`;
   g.meta.textContent = txt;
   const busy = !!g.awaiting;
@@ -207,10 +210,11 @@ function paint(node) {
   // Stop always gives the buttons back, even when a run never reports back (say it was deleted from the queue)
   const stop = !!(g.directing || busy);
   g.direct.textContent = stop ? "Stop" : "Direct";
+  const blendNext = blendWhenDone(node) && !s.blended;
   g.direct.title = stop ? "Stop directing and free the buttons. A run already queued still finishes (ComfyUI's Cancel stops it)."
-                        : DIRECT_TIP;
+                        : (blendNext ? DIRECT_BLEND_TIP : DIRECT_TIP);
   g.direct.classList.toggle("on", stop);
-  g.direct.disabled = !stop && !!(total && made >= total);
+  g.direct.disabled = !stop && !!(total && made >= total) && !blendNext;
   fit(node);
 }
 
@@ -327,8 +331,11 @@ function done(ok, e) {
   const s = g.status || {};
   if (g.directing) {
     const made = Math.max(s.approved | 0, s.pending | 0);
-    if (s.total && made >= s.total) g.directing = false;
-    else { paint(node); press(node, "approve"); return; }
+    if (g.directing === "blend") g.directing = false;              // the blend at the end of a directed take
+    else if (s.total && made >= s.total) {
+      g.directing = false;
+      if (blendWhenDone(node) && !s.blended) { g.directing = "blend"; paint(node); press(node, "blend"); return; }
+    } else { paint(node); press(node, "approve"); return; }
   }
   paint(node);
 }
@@ -400,6 +407,12 @@ app.registerExtension({
         e.stopPropagation();
         if (this._gwd.awaiting) { stop(this); return; }
         if (this._gwd.directing) { this._gwd.directing = false; paint(this); return; }
+        const s = this._gwd.status || {};
+        if (s.total && Math.max(s.approved | 0, s.pending | 0) >= s.total) {   // every window made: just the blend
+          this._gwd.directing = "blend";
+          press(this, "blend");
+          return;
+        }
         this._gwd.directing = true;
         press(this, "approve");
       };
@@ -417,7 +430,7 @@ app.registerExtension({
         } catch (err) { /* ignore */ }
         paint(this);
       };
-      for (const name of ["run_name", "rewind_to_window", "bypass_blend"]) {
+      for (const name of ["run_name", "rewind_to_window", "bypass_blend", "blend_when_done"]) {
         const w = W(this, name);
         if (!w) continue;
         const prev = w.callback;
@@ -441,7 +454,7 @@ app.registerExtension({
       for (const w of this.widgets || []) {
         const vals = w.options?.values;
         if (Array.isArray(vals) && !vals.includes(w.value)) w.value = vals.includes("reroll") ? "reroll" : vals[0];
-        if (["new_seed_on_reroll", "keep_late_steps", "bypass_blend"].includes(w.name) && typeof w.value !== "boolean") w.value = false;
+        if (["new_seed_on_reroll", "keep_late_steps", "bypass_blend", "blend_when_done"].includes(w.name) && typeof w.value !== "boolean") w.value = false;
         if (w.name === "rewind_to_window" && !(Number.isInteger(w.value) && w.value >= 1)) w.value = 1;
         if (w.name === "run_name" && typeof w.value !== "string") w.value = "take1";
       }
