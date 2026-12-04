@@ -97,18 +97,20 @@ def _origin_parts(value):
     hostname = (parsed.hostname or "").lower()
     if not hostname:
         return "", None
-    port = parsed.port
-    if port is None:
-        port = 443 if parsed.scheme == "https" else 80
+    try:
+        port = parsed.port
+    except ValueError:
+        return "", None
     return hostname, port
 
 
 def _host_parts(host_header):
     parsed = urlsplit("//" + (host_header or "").strip().lower())
     hostname = (parsed.hostname or "").lower()
-    port = parsed.port
-    if port is None:
-        port = 80
+    try:
+        port = parsed.port
+    except ValueError:
+        return "", None
     return hostname, port
 
 
@@ -126,7 +128,9 @@ def _reject_csrf(request, web):
         oh, op = _origin_parts(request.headers.get("Referer") or "")
         if not oh:
             return web.json_response({"error": "Missing Origin. Same-origin UI requests send it."}, status=403)
-    if oh != hh or op != hp:
+    # like ComfyUI's own check: a side without an explicit port is compared by hostname only. A reverse proxy often
+    # forwards Host without the port (nginx's $host, RunPod, cloudflared), while the browser's Origin keeps it.
+    if oh != hh or (op is not None and hp is not None and op != hp):
         return web.json_response({"error": "Origin does not match Host."}, status=403)
     return None
 

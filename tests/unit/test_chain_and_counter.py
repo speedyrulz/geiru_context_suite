@@ -85,9 +85,24 @@ def test_guard_blocks(headers, msg):
     assert status == 403 and msg in text
 
 
-@pytest.mark.xfail(strict=True, reason="B1: Host without a port behind an HTTPS proxy is compared as port 80 vs 443")
-def test_guard_https_proxy_without_port():
-    assert guard(Host="comfy.example.com", Origin="https://comfy.example.com") is None
+@pytest.mark.parametrize("host, origin", [
+    ("comfy.example.com", "https://comfy.example.com"),           # B1: a reverse proxy forwards Host without a port
+    ("comfy.example.com", "https://comfy.example.com:8443"),
+    ("comfy.example.com:8188", "https://comfy.example.com"),
+    ("[::1]:8188", "http://[::1]:8188"),
+])
+def test_guard_port_only_compared_when_both_sides_have_one(host, origin):
+    assert guard(Host=host, Origin=origin) is None
+
+
+@pytest.mark.parametrize("headers, msg", [
+    (dict(Host="comfy.example.com", Origin="https://evil.example.com"), "does not match"),
+    (dict(Host="example.com:abc", Origin="http://example.com"), "Missing Host"),
+    (dict(Host="example.com", Origin="http://example.com:99999"), "Missing Origin"),
+])
+def test_guard_blocks_bad_ports_and_other_hosts(headers, msg):
+    status, text = guard(**headers)
+    assert status == 403 and msg in text
 
 
 def test_routes(out_dirs):

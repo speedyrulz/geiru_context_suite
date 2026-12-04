@@ -101,34 +101,38 @@ function loadPath(pair) {
   return (p == null || p === "") ? "h3_context" : p;
 }
 
-async function firstClipExists(pair) {
+// POST to one of this pack's routes. Throws when the server couldn't be asked or turned the request down (say a
+// reverse proxy changed the Host header), so a failed check is never mistaken for an answer.
+async function post(path, body) {
+  let r;
   try {
-    const r = await api.fetchApi("/clown_chain/slot_exists", {
+    r = await api.fetchApi(path, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ latent_path: loadPath(pair), clip_index: 1 }),
+      body: JSON.stringify(body),
     });
-    if (!r.ok) return false;
-    const j = await r.json();
-    return !!j.exists;
   } catch (e) {
-    return false;
+    throw new Error(e?.message || String(e));
   }
+  let j = null;
+  try { j = await r.json(); } catch (e) { /* not JSON */ }
+  if (!r.ok) throw new Error(j?.error || `HTTP ${r.status} ${r.statusText || ""}`.trim());
+  return j || {};
+}
+
+async function firstClipExists(pair) {
+  return !!(await post("/clown_chain/slot_exists", { latent_path: loadPath(pair), clip_index: 1 })).exists;
 }
 
 async function clearLatents(pair) {
-  try {
-    const r = await api.fetchApi("/clown_chain/clear_latents", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ latent_path: loadPath(pair) }),
-    });
-    if (!r.ok) return 0;
-    const j = await r.json();
-    return j.removed | 0;
-  } catch (e) {
-    return 0;
-  }
+  return (await post("/clown_chain/clear_latents", { latent_path: loadPath(pair) })).removed | 0;
+}
+
+// a message under the indices until the next button press
+function say(ctrl, msg) {
+  if (!ctrl?._clownChain) return;
+  ctrl._clownChain.note = msg || "";
+  paint(ctrl);
 }
 
 function writeClip(node, value) {
@@ -182,13 +186,16 @@ function paint(ctrl) {
   const a = readClip(pair.load);
   const b = readClip(pair.save);
   const left = ctrl._clownChain.remaining | 0;
+  let text;
   if (ctrl._clownChain.chaining) {
-    meta.textContent = left
+    text = left
       ? `Chaining  Load ${a} / Save ${b}  ·  ${left} left`
       : `Chaining  Load ${a} / Save ${b}`;
   } else {
-    meta.textContent = `Load ${a} / Save ${b}`;
+    text = `Load ${a} / Save ${b}`;
   }
+  const note = ctrl._clownChain.note;
+  meta.textContent = note ? `${text}  ·  ${note}` : text;
   const chainBtn = ctrl._clownChain.chainBtn;
   if (chainBtn) {
     chainBtn.textContent = ctrl._clownChain.chaining ? "Stop" : "Chain";
@@ -237,9 +244,19 @@ async function startChain(ctrl) {
   const load = readClip(pair.load);
   const save = readClip(pair.save);
   const atFirst = load === 0 && save <= 1;
-  if (atFirst && !(await firstClipExists(pair))) {
-    await queueOnce(ctrl);
-    return true;
+  if (atFirst) {
+    let exists;
+    try {
+      exists = await firstClipExists(pair);
+    } catch (e) {
+      // couldn't ask: don't guess "not saved", or clip 1 would be made again over the saved one
+      say(ctrl, `Couldn't check for a saved clip 1: ${e.message}`);
+      return false;
+    }
+    if (!exists) {
+      await queueOnce(ctrl);
+      return true;
+    }
   }
   if (!advance(ctrl)) return false;
   await queueOnce(ctrl);
@@ -328,9 +345,10 @@ app.registerExtension({
       root.append(row, row2, row3, meta);
       swallow(root);
       this.addDOMWidget("clown_chain", "CLOWN_CHAIN", root, { serialize: false });
-      this._clownChain = { chaining: false, awaiting: false, remaining: 0, meta, chainBtn };
+      this._clownChain = { chaining: false, awaiting: false, remaining: 0, note: "", meta, chainBtn };
       approve.onclick = async (e) => {
         e.stopPropagation();
+        this._clownChain.note = "";
         if (this._clownChain.awaiting) return;
         stopChain(this);
         if (!advance(this)) return;
@@ -338,12 +356,14 @@ app.registerExtension({
       };
       reroll.onclick = async (e) => {
         e.stopPropagation();
+        this._clownChain.note = "";
         if (this._clownChain.awaiting) return;
         stopChain(this);
         await queueOnce(this);
       };
       chainBtn.onclick = async (e) => {
         e.stopPropagation();
+        this._clownChain.note = "";
         if (this._clownChain.chaining) {
           stopChain(this);
           return;
@@ -360,24 +380,27 @@ app.registerExtension({
       };
       resetBtn.onclick = (e) => {
         e.stopPropagation();
+        this._clownChain.note = "";
         if (this._clownChain.awaiting) return;
         stopChain(this);
         resetFirst(this);
       };
       clearBtn.onclick = async (e) => {
         e.stopPropagation();
+        this._clownChain.note = "";
         if (this._clownChain.awaiting || this._clownChain.chaining) return;
         const pair = findPair(this);
         if (!pair) {
           paint(this);
           return;
         }
-        const n = await clearLatents(pair);
-        paint(this);
-        if (this._clownChain?.meta) {
-          this._clownChain.meta.textContent = n
+        try {
+          const n = await clearLatents(pair);
+          say(this, n
             ? `Removed ${n} numbered slot${n === 1 ? "" : "s"}. Custom names kept.`
-            : "No numbered chain slots to remove.";
+            : "No numbered chain slots to remove.");
+        } catch (err) {
+          say(this, `Couldn't clear latents: ${err.message}`);
         }
       };
       paint(this);
