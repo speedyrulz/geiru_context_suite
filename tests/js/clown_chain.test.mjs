@@ -64,3 +64,68 @@ test("Approve advances Load / Save and queues once", async () => {
   assert.equal(app.queued, 1);
   await settle();
 });
+
+// ---------------------------------------------------------------- B2: runs ComfyUI turns down, Stop
+
+function busy() {
+  return button(chain, "Approve").disabled;
+}
+
+test("B2: a run ComfyUI turns down gives the buttons back", async () => {
+  api.rejectNext = 1;
+  await click(button(chain, "Run/Re-roll"));
+  assert.equal(app.queued, 1);
+  assert.equal(busy(), false);
+  assert.match(text(chain), /ComfyUI didn't run it/);
+  await click(button(chain, "Run/Re-roll"));                  // and they work again
+  assert.equal(app.queued, 2);
+  assert.equal(busy(), true);
+});
+
+test("B2: a chain whose next run is turned down stops", async () => {
+  api.routes["/clown_chain/slot_exists"] = () => [200, { exists: true }];
+  await click(button(chain, "Chain"));
+  assert.deepEqual(indices(), [1, 2]);
+  api.rejectNext = 1;
+  api.emit("execution_success", { prompt_id: api.prompts.at(-1) });
+  await settle();
+  assert.deepEqual(indices(), [2, 3]);
+  assert.equal(app.queued, 2);
+  assert.equal(busy(), false);
+  assert.ok(button(chain, "Chain"));
+});
+
+test("B2: while a run is out, Stop gives the buttons back", async () => {
+  await click(button(chain, "Run/Re-roll"));
+  assert.equal(busy(), true);
+  await click(button(chain, "Stop"));
+  assert.equal(busy(), false);
+  assert.match(text(chain), /Stopped/);
+  api.emit("execution_success", { prompt_id: api.prompts.at(-1) });   // the old run finishing changes nothing
+  await settle();
+  assert.equal(app.queued, 1);
+  assert.deepEqual(indices(), [0, 1]);
+});
+
+test("Chain with segments = 2 makes two clips and stops", async () => {
+  widget(chain, "segments").value = 2;
+  api.routes["/clown_chain/slot_exists"] = () => [200, { exists: true }];
+  await click(button(chain, "Chain"));
+  assert.deepEqual(indices(), [1, 2]);
+  api.emit("execution_success", { prompt_id: api.prompts.at(-1) });
+  await settle();
+  assert.deepEqual(indices(), [2, 3]);
+  api.emit("execution_success", { prompt_id: api.prompts.at(-1) });
+  await settle();
+  assert.equal(app.queued, 2);
+  assert.equal(busy(), false);
+});
+
+test("A failed run stops the chain", async () => {
+  api.routes["/clown_chain/slot_exists"] = () => [200, { exists: true }];
+  await click(button(chain, "Chain"));
+  api.emit("execution_error", { prompt_id: api.prompts.at(-1) });
+  await settle();
+  assert.equal(app.queued, 1);
+  assert.equal(busy(), false);
+});

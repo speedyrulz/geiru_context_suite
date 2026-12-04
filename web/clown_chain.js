@@ -5,12 +5,14 @@
 // H3 Motion Context Load / Save Latent nodes (both packs use those names), and Geiru Save / Load Latent.
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
+import { queueRun } from "./geiru_queue.js";
 
 // Geiru Save / Load Latent, or the Motion Context ones: either works
 const LOADS = ["MiniMaxH3MotionContextLoadLatent", "GeiruLoadLatent"];
 const SAVES = ["MiniMaxH3MotionContextSaveLatent", "GeiruSaveLatent"];
 const CHAIN = "H3ClownChain";
 const MAX = 9999;
+const CHAIN_TIP = "Approve on a loop. segments > 0 stops after that many clips; 0 runs until Stop.";
 
 const CSS = `
 .clownchain-chain{display:flex;flex-direction:column;gap:6px;color:#ddd;font:12px/1.3 sans-serif;width:100%;box-sizing:border-box;padding:2px 0 4px;}
@@ -196,10 +198,16 @@ function paint(ctrl) {
   }
   const note = ctrl._clownChain.note;
   meta.textContent = note ? `${text}  ·  ${note}` : text;
+  // while a run is out, every button but Stop waits for it. Stop always gives them back.
+  const busy = !!(ctrl._clownChain.chaining || ctrl._clownChain.awaiting);
+  for (const b of ctrl._clownChain.buttons || []) b.disabled = busy;
   const chainBtn = ctrl._clownChain.chainBtn;
   if (chainBtn) {
-    chainBtn.textContent = ctrl._clownChain.chaining ? "Stop" : "Chain";
-    chainBtn.classList.toggle("on", !!ctrl._clownChain.chaining);
+    chainBtn.textContent = busy ? "Stop" : "Chain";
+    chainBtn.title = busy
+      ? "Stop chaining and free the buttons. A run already queued still finishes (ComfyUI's Cancel stops it)."
+      : CHAIN_TIP;
+    chainBtn.classList.toggle("on", busy);
   }
 }
 
@@ -238,6 +246,7 @@ function resetFirst(ctrl) {
   return true;
 }
 
+// true when the chain's first run was queued
 async function startChain(ctrl) {
   const pair = findPair(ctrl);
   if (!pair) return false;
@@ -253,22 +262,28 @@ async function startChain(ctrl) {
       say(ctrl, `Couldn't check for a saved clip 1: ${e.message}`);
       return false;
     }
-    if (!exists) {
-      await queueOnce(ctrl);
-      return true;
-    }
+    if (!exists) return queueOnce(ctrl);
   }
   if (!advance(ctrl)) return false;
-  await queueOnce(ctrl);
-  return true;
+  return queueOnce(ctrl);
 }
 
+// queue one run. False (and the buttons given back) when ComfyUI turned it down.
 async function queueOnce(ctrl) {
   const pair = findPair(ctrl);
-  if (!pair) return;
-  ctrl._clownChain.awaiting = true;
+  if (!pair) return false;
+  const c = ctrl._clownChain;
+  const run = (c.run = (c.run | 0) + 1);
+  c.awaiting = true;
   live = ctrl;
-  await app.queuePrompt(0, 1);
+  paint(ctrl);
+  const { queued } = await queueRun();
+  if (c.run !== run || !c.awaiting) return queued;   // finished or stopped meanwhile
+  if (!queued) {
+    stopChain(ctrl);
+    say(ctrl, "ComfyUI didn't run it - check its error message.");
+  }
+  return queued;
 }
 
 function onPromptDone(ok) {
@@ -330,7 +345,7 @@ app.registerExtension({
       reroll.title = "Queue at the current Load/Save indices. Use this instead of ComfyUI's Run button.";
       const chainBtn = document.createElement("button");
       chainBtn.textContent = "Chain";
-      chainBtn.title = "Approve on a loop. segments > 0 stops after that many clips; 0 runs until Stop.";
+      chainBtn.title = CHAIN_TIP;
       const resetBtn = document.createElement("button");
       resetBtn.textContent = "Reset";
       resetBtn.title = "Set Load 0 / Save 1. Does not queue or delete files.";
@@ -345,7 +360,10 @@ app.registerExtension({
       root.append(row, row2, row3, meta);
       swallow(root);
       this.addDOMWidget("clown_chain", "CLOWN_CHAIN", root, { serialize: false });
-      this._clownChain = { chaining: false, awaiting: false, remaining: 0, note: "", meta, chainBtn };
+      this._clownChain = {
+        chaining: false, awaiting: false, remaining: 0, note: "", meta, chainBtn,
+        buttons: [approve, reroll, resetBtn, clearBtn],
+      };
       approve.onclick = async (e) => {
         e.stopPropagation();
         this._clownChain.note = "";
@@ -364,11 +382,12 @@ app.registerExtension({
       chainBtn.onclick = async (e) => {
         e.stopPropagation();
         this._clownChain.note = "";
-        if (this._clownChain.chaining) {
+        if (this._clownChain.chaining || this._clownChain.awaiting) {
+          const waiting = this._clownChain.awaiting;
           stopChain(this);
+          if (waiting) say(this, "Stopped. The run already queued still finishes.");
           return;
         }
-        if (this._clownChain.awaiting) return;
         if (!findPair(this)) {
           paint(this);
           return;

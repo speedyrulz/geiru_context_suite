@@ -1,0 +1,86 @@
+// Geiru Window Director's buttons (web/window_director.js) against a fake ComfyUI frontend.
+import { test, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import { api, app, button, click, dialogs, loadWeb, settle, text, widget } from "./fake_comfy.mjs";
+
+await loadWeb("window_director.js");
+
+let node, status;
+
+beforeEach(async () => {
+  api.reset();
+  app.graph._nodes.length = 0;
+  app.queued = 0;
+  status = { run: "take1", total: 3, approved: 0, pending: 0, all_made: false, blended: false, joined: false,
+             msg: "", thumbs: {}, aspect: 1.5 };
+  api.routes["/geiru_window_director/status"] = () => [200, status];
+  api.routes["/geiru_window_director/reset"] = () => [200, { ...status, total: 0 }];
+  node = await app.addNode("GeiruWindowDirector", {
+    run_name: "take1", rewind_to_window: 1, new_seed_on_reroll: false, keep_late_steps: false, bypass_blend: false,
+    preview: "this window", action: "reroll",
+  });
+  await settle();
+});
+
+const busy = () => button(node, "Approve").disabled;
+
+// the server's side of a finished window: the status event, then the run's success
+async function finish(s) {
+  status = { ...status, ...s };
+  api.emit("geiru_window_director.status", status);
+  api.emit("execution_success", { prompt_id: api.prompts.at(-1) });
+  await settle();
+}
+
+test("Approve queues one run with the approve action, then leaves a plain Run as a re-roll", async () => {
+  let sent;
+  const wrapped = api.queuePrompt;          // geiru_queue.js's wrapper
+  api.queuePrompt = async function (...a) { sent = widget(node, "action").value; return wrapped.apply(this, a); };
+  try {
+    await click(button(node, "Approve"));
+  } finally {
+    api.queuePrompt = wrapped;
+  }
+  assert.equal(sent, "approve");
+  assert.equal(widget(node, "action").value, "reroll");
+  assert.equal(busy(), true);
+  await finish({ pending: 1 });
+  assert.equal(busy(), false);
+});
+
+test("B2: a run ComfyUI turns down gives the buttons back", async () => {
+  api.rejectNext = 1;
+  await click(button(node, "Approve"));
+  await settle();
+  assert.equal(busy(), false);
+  assert.match(text(node), /ComfyUI didn't run it/);
+});
+
+test("B2: Stop gives the buttons back while a run is out", async () => {
+  await click(button(node, "Run/Re-roll"));
+  assert.equal(busy(), true);
+  await click(button(node, "Stop"));
+  assert.equal(busy(), false);
+  assert.ok(button(node, "Direct"));
+  await finish({ pending: 1 });              // the old run finishing doesn't press anything
+  assert.equal(app.queued, 1);
+});
+
+test("Direct approves window after window until every window is made", async () => {
+  await click(button(node, "Direct"));
+  await finish({ pending: 1 });
+  await finish({ approved: 1, pending: 2 });
+  await finish({ approved: 2, pending: 3 });
+  assert.equal(app.queued, 3);
+  assert.equal(busy(), false);
+  assert.ok(button(node, "Direct"));
+});
+
+test("Reset asks first", async () => {
+  dialogs.answer = false;
+  await click(button(node, "Reset"));
+  assert.equal(api.posted.filter(([p]) => p === "/geiru_window_director/reset").length, 0);
+  dialogs.answer = true;
+  await click(button(node, "Reset"));
+  assert.equal(api.posted.filter(([p]) => p === "/geiru_window_director/reset").length, 1);
+});

@@ -19,6 +19,9 @@ class El {
     this.title = "";
     this.style = {};
     this.disabled = false;
+    this.isConnected = false;       // never laid out: sizes read as 0
+    this.offsetWidth = 0;
+    this.offsetHeight = 0;
     this.listeners = {};
     const cls = new Set();
     this.classList = {
@@ -26,6 +29,9 @@ class El {
       toggle: (c, on) => { if (on ?? !cls.has(c)) cls.add(c); else cls.delete(c); },
     };
   }
+  set innerHTML(v) { if (v === "") this.children = []; }
+  get innerHTML() { return ""; }
+  remove() {}
   append(...els) { this.children.push(...els); }
   appendChild(el) { this.children.push(el); return el; }
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
@@ -39,30 +45,36 @@ globalThis.document = {
   body: new El("body"),
 };
 globalThis.window ||= globalThis;
+globalThis.requestAnimationFrame ||= (fn) => setTimeout(fn, 0);
+export const dialogs = { confirm: [], answer: true };     // what confirm() was asked, and what it answers
+globalThis.confirm = (msg) => { dialogs.confirm.push(msg); return dialogs.answer; };
 
 // ---------------------------------------------------------------- api
 
 export class FakeApi {
-  constructor() { this.reset(); }
+  constructor() { this.listeners = {}; this.reset(); }
+  // between tests: forget routes, calls and the queue (the pack's event listeners stay, as they were registered once)
   reset() {
-    this.listeners = {};
     this.routes = {};          // path -> (body) => [status, json]
     this.posted = [];          // [path, body]
     this.prompts = [];         // prompt ids handed out
     this.rejectNext = 0;       // how many queuePrompt calls ComfyUI turns down (400, node errors)
+    if (this.__geiruQueue) this.__geiruQueue.waiters.length = 0;
     this.queue = { queue_running: [], queue_pending: [] };
     this.nextId = 1;
   }
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
   removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter((f) => f !== fn); }
   emit(type, detail) { for (const fn of this.listeners[type] || []) fn({ detail }); }
+  apiURL(p) { return `/api${p}`; }
   async fetchApi(p, opts = {}) {
     if (p === "/queue") return response(200, this.queue);
+    const [route, qs] = p.split("?");
     const body = opts.body ? JSON.parse(opts.body) : null;
-    this.posted.push([p, body]);
-    const h = this.routes[p];
+    this.posted.push([route, body]);
+    const h = this.routes[route];
     if (!h) return response(404, { error: "no route" });
-    const [status, json] = await h(body);
+    const [status, json] = await h(body, new URLSearchParams(qs || ""));
     return response(status, json);
   }
   // like ComfyUI_frontend's api.queuePrompt: the /prompt response, or throws when the prompt is turned down
