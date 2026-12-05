@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.4.0
+
+### Geiru Join Clips (new node)
+Joins a finished chain into one video file in a single node, sound included. It replaces the `sane_clown_combiner` workflow for Geiru Context chains.
+- Reads the clips **one at a time**: decodes a clip's Save Latent file (or reads its saved video), cuts it like Context Trim (the first clip keeps its front, the last its end) and writes it straight into the file. The RAM it needs is one clip's, however long the chain.
+- **`source`:** `latents` (the default) decodes the Save Latent files with the chain's VAEs. Every clip is whole, the final clip's end too, and the video is compressed once. `videos` cuts saved clip videos that weren't cut yet; `trimmed videos` joins videos Context Trim already cut, as they are.
+- The sound is cut on the whole video's timeline, so it stays in sync however long the chain. At each join it's cross-faded over `audio_blend_ms` (40 ms), from the sound the cut takes away, so it doesn't click and the length doesn't change.
+- `first_clip` / `last_clip` join part of a chain. It finds VHS (`clip_00001-audio.mp4`) and ComfyUI (`clip_00001_.mp4`) video names, and asks for the name when a folder holds more than one chain.
+- Stops with a message saying what's wrong, and leaves no half-written file, on a gap in the clips, clips of different sizes or frame rates, sound of another sample rate or a file cut short. ComfyUI's Cancel stops it the same way.
+- Not for chains with Geiru Anchoring, or odd/even shots, which are cut differently.
+- Example workflow: **one_node_clown_combiner** (`join_chain_with_geiru_join_clips`).
+
+### Checked
+- Unit tests with fake VAEs that write real H.264 files and read them back (stub and real ComfyUI).
+- On the CPU with the real H3 VAEs. A 90-frame video, marked with its frame numbers and a sound sweep, was cut into a 3-clip chain (overlap 39, `drop_last` 17). Each clip was encoded and saved with Geiru Save Latent's format, then joined:
+  - The video is all 90 source frames, in order.
+  - The sound is 120000 samples long, exactly 90 frames at 24 fps.
+  - Every clip's sound sits at the same 4 ms the audio VAE gives on its own, so the join adds no offset.
+  - The joins don't click.
+  - Memory stayed flat from clip to clip.
+- In the real ComfyUI frontend 1.60.3: queued with Run, the joined video plays in the node.
+- Not checked on a GPU, or on a full-size chain.
+
 ## 1.3.0
 
 New features, mostly for Geiru Window Director. Renders are unchanged, and saved workflows keep their settings: the new settings are optional and start off as before.
