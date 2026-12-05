@@ -234,6 +234,59 @@ ANCHOR_AUDIO_INPUTS = {
 }
 
 
+# --------------------------------------------------------------------------- setting checks
+
+WARN_EVENT = "geiru_context_suite.warning"      # web/geiru_warnings.js shows it as a pop-up
+TRIM_CLASS = "GeiruH3ContextTrimExperimental"
+
+
+def _warn(who, text):
+    """A setting that will spoil the render, said before the sampler starts: in the console, and as a pop-up in
+    the browser."""
+    logging.warning(f"[{who}] {text}")
+    try:
+        from server import PromptServer
+        PromptServer.instance.send_sync(WARN_EVENT, {"who": who, "text": text})
+    except Exception:
+        pass
+
+
+def _int_input(v):
+    """A widget value from the queued prompt, or None for a link ([node, slot]) or anything else."""
+    return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def _check_trim(who, prompt, window, drop_last, drop_first, at_end):
+    """Geiru Context Trim, in the same workflow, has to cut what this node holds, or every join repeats, skips or
+    jumps. Trim runs after the render, too late to say, so this node reads Trim's settings from the queued prompt."""
+    if not isinstance(prompt, dict):
+        return
+    window, drop_last, drop_first = int(window), int(drop_last), int(drop_first)
+    name = "tail_frames" if at_end else "head_frames"
+    for nid, node in prompt.items():
+        if not isinstance(node, dict) or node.get("class_type") != TRIM_CLASS:
+            continue
+        inputs = node.get("inputs") or {}
+        ov, dl = _int_input(inputs.get("overlap_frames")), _int_input(inputs.get("drop_last"))
+        if ov is not None and ov != window:
+            _warn(who, f"Geiru Context Trim (node {nid}) has overlap_frames {ov}, but {name} here is {window}, so "
+                       f"every join {'repeats' if ov < window else 'skips'} {abs(window - ov)} frames. Set them the "
+                       "same.")
+            continue
+        if at_end or dl is None:
+            continue
+        # Trim keeps the previous clip up to drop_last from its end and this clip from (overlap - drop_last). The
+        # join is seamless when this clip starts on a held copy, or on the first frame made after them.
+        if dl < drop_last:
+            _warn(who, f"Geiru Context Trim (node {nid}) has drop_last {dl}, but drop_last here is {drop_last}: each "
+                       "join cuts from the previous clip to frames this clip made fresh, so it can jump. Set Trim's "
+                       f"drop_last to {drop_last}.")
+        elif ov is not None and dl > window - drop_first:
+            _warn(who, f"Geiru Context Trim (node {nid}) has drop_last {dl}: each join starts this clip before the "
+                       f"frames it holds (drop_first {drop_first}), so it can jump. Set Trim's drop_last to "
+                       f"{max(drop_last, 0)}.")
+
+
 # --------------------------------------------------------------------------- Geiru Context and Geiru Anchoring
 
 def _drop_fl(drop_last, drop_first, who):
@@ -318,6 +371,15 @@ def _hold(who, latent, source, window, drop_last, drop_first, hold_audio, audio_
         if ta.shape[1:-1] != sa.shape[1:-1]:
             logging.warning(f"[{who}] audio latent shapes differ ({tuple(sa.shape)} vs {tuple(ta.shape)}) - audio not held")
         else:
+            # H3's audio lines up with the picture every 3 frames: held audio that starts between two grid points
+            # is put a fraction of a step off, and the error builds up shot after shot
+            off = (Lt if at_end else Ls) - F_all
+            if off % 3:
+                name = "tail_frames" if at_end else "head_frames"
+                clip = "this shot" if at_end else "the previous shot"
+                _warn(who, f"the held audio starts at frame {off} of {clip}, off H3's audio grid (every 3rd frame), "
+                           "so the sound slips a little more with each shot. Use clip lengths that are multiples of "
+                           f"3 (141, 192, 243, 294 or 345 frames) with {name} 39.")
             drop = max(0, int(audio_drop))
             want = F_all - drop                         # frames of held audio
             if want <= 0:
@@ -414,6 +476,7 @@ class H3ClownContextExperimental:
                                              "tooltip": "Previous shot's saved latent (list or packed). If empty, the latent passes through. "
                                                         "Not loaded at all on the first shot."}),
             },
+            "hidden": {"prompt": "PROMPT"},       # to check Geiru Context Trim's settings before the render
         }
 
     def check_lazy_status(self, first_shot=1, shot_number=None, previous_shot=None, **kw):
@@ -422,8 +485,11 @@ class H3ClownContextExperimental:
             return []
         return ["previous_shot"] if previous_shot is None else []
 
-    def anchor(self, latent, head_frames, *args, degradation_protection=True, **kwargs):
+    def anchor(self, latent, head_frames, *args, degradation_protection=True, prompt=None, **kwargs):
         raw = self._anchor(latent, head_frames, *args, **kwargs)[0]
+        a = dict(zip(("drop_last", "drop_first"), args))
+        _check_trim("Geiru Context", prompt, head_frames, kwargs.get("drop_last", a.get("drop_last", 17)),
+                    kwargs.get("drop_first", a.get("drop_first", 0)), at_end=False)
         out = dict(raw)
         out["geiru_held"] = raw is not latent                     # False on the first shot: read by Geiru Protection LoRA (experimental repo)
         out["geiru_protection"] = bool(degradation_protection)   # read by Keystone / Late Lock / Context Noise
@@ -490,6 +556,7 @@ class H3BlockTailAnchorExperimental:
                                         "tooltip": "Optional. Connect your Shot Number to skip the first shot. If left empty, "
                                                    "Anchoring works as before."}),
             },
+            "hidden": {"prompt": "PROMPT"},       # to check Geiru Context Trim's settings before the render
         }
 
     def check_lazy_status(self, first_shot=1, shot_number=None, next_shot=None, **kw):
@@ -498,8 +565,9 @@ class H3BlockTailAnchorExperimental:
             return []
         return ["next_shot"] if next_shot is None else []
 
-    def anchor(self, latent, tail_frames, *args, **kwargs):
+    def anchor(self, latent, tail_frames, *args, prompt=None, **kwargs):
         out = self._anchor(latent, tail_frames, *args, **kwargs)[0]
+        _check_trim("Geiru Anchoring", prompt, tail_frames, 0, 0, at_end=True)
         if out is not latent:                 # something is held at the end of this shot
             out = dict(out)
             out["geiru_anchored"] = True       # Keystone / Late Lock skip the capstone (it would sit in the same place)

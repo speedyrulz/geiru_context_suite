@@ -348,6 +348,24 @@ def test_with_room_retries_once_on_oom(monkeypatch):
         hw._with_room(lambda: {}["x"])
 
 
+@pytest.mark.parametrize("length, overlap, expect", [
+    (124, 39, []),
+    (120, 39, ["context_length 120 isn't 17n + 5 (5, 22, 39, 56 ...), so 107 is used. Set it to 107 or 124."]),
+    (124, 40, ["context_overlap 40 isn't 17n + 5 (5, 22, 39, 56 ...), so 39 is used. Set it to 39 or 56."]),
+    (124, 124, ["context_overlap 124 leaves no new frames in a 124-frame window, so 107 is used. Make it smaller "
+                "than context_length."]),
+])
+def test_window_sizes_that_arent_17n_plus_5(caplog, length, overlap, expect):
+    """F7: said before the render, with the size that's used instead."""
+    SERVER.sent.clear()
+    lt = hw._video_latent_t(length)
+    hw._check_window_frames(length, overlap, lt, min(hw._video_latent_t(overlap), lt - 5))
+    assert [p["text"] for e, p in SERVER.sent if e == "geiru_context_suite.warning"] == expect
+    assert [r.levelname for r in caplog.records if r.getMessage().startswith("[Geiru Hybrid Windows]")] == \
+        ["WARNING"] * len(expect)
+    assert [hw._frames_of_t(hw._video_latent_t(f)) for f in (5, 22, 39, 124, 141)] == [5, 22, 39, 124, 141]
+
+
 def test_hybrid_windows_inputs():
     req = hw.H3ClownHybridWindows.INPUT_TYPES()["required"]
     assert "fuse_method" in req

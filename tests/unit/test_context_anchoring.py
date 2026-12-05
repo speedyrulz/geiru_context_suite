@@ -6,7 +6,7 @@ as a value (plus an offset per clip), each audio step its own index, so the copi
 import pytest
 import torch
 
-from _harness import av_latent, load, logged, split
+from _harness import SERVER, av_latent, load, logged, split
 
 nodes = load("nodes")
 
@@ -281,3 +281,96 @@ def test_anchoring_lazy_status():
     n = nodes.H3BlockTailAnchorExperimental()
     assert n.check_lazy_status(first_shot=1, shot_number=1) == []
     assert n.check_lazy_status(first_shot=1, shot_number=None) == ["next_shot"]
+
+
+# ---------------------------------------------------------------- F7: setting checks before the render
+
+
+def _warnings():
+    return [p for e, p in SERVER.sent if e == nodes.WARN_EVENT]
+
+
+@pytest.fixture
+def popups():
+    SERVER.sent.clear()
+    yield _warnings
+    SERVER.sent.clear()
+
+
+def test_held_audio_off_the_grid_is_said_before_the_render(caplog, popups):
+    """F7: a 124-frame previous shot puts the held audio's start (frame 85) between two of H3's audio steps."""
+    lat, prev = av_latent(T, A), av_latent(37, 207, video_offset=PREV, audio_offset=PREV)
+    ctx(lat, prev)
+    text = logged(caplog)
+    assert "WARNING" in text and "[Geiru Context] the held audio starts at frame 85 of the previous shot" in text
+    assert "multiples of 3 (141, 192, 243, 294 or 345 frames) with head_frames 39" in text
+    assert popups() == [{"who": "Geiru Context", "text": popups()[0]["text"]}]
+    assert popups()[0]["text"].startswith("the held audio starts at frame 85")
+
+
+def test_held_audio_on_the_grid_says_nothing(shots, caplog, popups):
+    ctx(*shots)                                   # 243 frames, 39 held: starts at frame 204
+    anc(*shots)
+    assert "audio grid" not in logged(caplog) and popups() == []
+
+
+def test_audio_grid_not_checked_without_held_audio(caplog, popups):
+    ctx(av_latent(T, A), av_latent(37, 207), hold_audio=False)
+    assert popups() == []
+
+
+def test_anchoring_checks_this_shots_length(caplog, popups):
+    lat, src = av_latent(37, 207), av_latent(T, A, video_offset=PREV, audio_offset=PREV)
+    anc(lat, src)
+    assert "[Geiru Anchoring] the held audio starts at frame 85 of this shot" in logged(caplog)
+    assert "with tail_frames 39" in popups()[0]["text"]
+
+
+def _trim(overlap=39, drop_last=17):
+    return {"7": {"class_type": "KSampler", "inputs": {"seed": 1}},
+            "12": {"class_type": nodes.TRIM_CLASS, "inputs": {"overlap_frames": overlap, "drop_last": drop_last,
+                                                              "images": ["9", 0]}}}
+
+
+@pytest.mark.parametrize("trim, kw, expect", [
+    (_trim(), {}, None),                                                       # the recommended setup
+    (_trim(56), {}, "has overlap_frames 56, but head_frames here is 39, so every join skips 17 frames"),
+    (_trim(22, 0), {}, "has overlap_frames 22, but head_frames here is 39, so every join repeats 17 frames"),
+    (_trim(39, 0), {}, "has drop_last 0, but drop_last here is 17: each join cuts from the previous clip to "
+                       "frames this clip made fresh"),
+    (_trim(39, 34), {}, None),                     # cut inside the held copies: still seamless
+    (_trim(39, 17), {"drop_last": 0, "drop_first": 17}, None),                 # the older 0 / 17 setup
+    (_trim(39, 34), {"drop_last": 0, "drop_first": 17}, "has drop_last 34: each join starts this clip before the "
+                                                         "frames it holds (drop_first 17)"),
+    (_trim(["3", 0], ["4", 0]), {}, None),           # linked from other nodes: not known before the run
+    ({"1": "not a node", "2": {"inputs": {}}}, {}, None),
+    ("not a prompt", {}, None),
+])
+def test_context_checks_context_trims_settings(shots, caplog, popups, trim, kw, expect):
+    """F7: Geiru Context Trim must cut what Context holds. Read from the queued prompt, before the render."""
+    ctx(*shots, prompt=trim, **kw)
+    found = [p["text"] for p in popups() if "Geiru Context Trim" in p["text"]]
+    if expect is None:
+        assert found == []
+    else:
+        assert len(found) == 1 and "(node 12)" in found[0] and expect in found[0]
+        assert "WARNING" in logged(caplog)
+
+
+def test_context_checks_trim_on_the_first_shot_too(shots, popups):
+    """Before shot 1 is rendered, not after."""
+    ctx(*shots, shot_number=1, prompt=_trim(56))
+    assert len(popups()) == 1
+
+
+def test_anchoring_checks_context_trims_overlap(shots, popups):
+    anc(*shots, prompt=_trim(56))
+    assert "has overlap_frames 56, but tail_frames here is 39" in popups()[0]["text"]
+    SERVER.sent.clear()
+    anc(*shots, prompt=_trim(39, 0))                  # drop_last is Context's business
+    assert popups() == []
+
+
+def test_context_and_anchoring_ask_for_the_prompt():
+    for cls in (nodes.H3ClownContextExperimental, nodes.H3BlockTailAnchorExperimental):
+        assert cls.INPUT_TYPES()["hidden"] == {"prompt": "PROMPT"}

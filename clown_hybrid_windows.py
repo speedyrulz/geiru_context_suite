@@ -44,7 +44,7 @@ import comfy.model_sampling
 import comfy.patcher_extension
 import comfy.utils
 
-from .nodes import _split
+from .nodes import _split, _warn
 from .geiru_balanced_attention import add_keystone_attention, parse_blocks, _ranges, LIGHTING_BLOCKS, BLOCK_MODES as KA_BLOCK_MODES
 
 KA_TAKE_FROM = ["context slice", "whole pie"]
@@ -295,6 +295,26 @@ def _eta(per_step, window_steps, blend_steps, windows_left):
 def _video_latent_t(frames):
     """H3 pixel frames (17n + 5) -> video latents (5n + 2)."""
     return ((int(frames) - 5) // 17) * 5 + 2
+
+
+def _frames_of_t(latents):
+    """Video latents (5n + 2) -> H3 pixel frames (17n + 5)."""
+    return ((int(latents) - 2) // 5) * 17 + 5
+
+
+def _check_window_frames(context_length, context_overlap, length, overlap):
+    """Window sizes that aren't 17n + 5 are rounded down to it, and an overlap as long as the window is cut to
+    leave room for new frames. Said before the render, with what's used instead."""
+    for name, asked, used in (("context_length", context_length, _frames_of_t(length)),
+                              ("context_overlap", context_overlap, _frames_of_t(overlap))):
+        if int(asked) == used:
+            continue
+        if name == "context_overlap" and (int(asked) - 5) % 17 == 0:
+            _warn(WHO, f"context_overlap {int(asked)} leaves no new frames in a {_frames_of_t(length)}-frame "
+                       f"window, so {used} is used. Make it smaller than context_length.")
+        else:
+            _warn(WHO, f"{name} {int(asked)} isn't 17n + 5 (5, 22, 39, 56 ...), so {used} is used. Set it to {used} "
+                       f"or {used + 17}.")
 
 
 def _ix(dim, ids):
@@ -1241,6 +1261,7 @@ class H3ClownHybridWindows:
             raise RuntimeError(f"{WHO} needs a newer ComfyUI with MiniMax H3 context windows (PR #17425). Update ComfyUI.")
         length = _video_latent_t(context_length)
         overlap = min(_video_latent_t(context_overlap), length - 5)
+        _check_window_frames(context_length, context_overlap, length, overlap)
         detail = None
         if detail_latent is not None and isinstance(detail_latent, dict) and detail_latent.get("samples") is not None:
             s = detail_latent["samples"]

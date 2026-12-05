@@ -76,6 +76,8 @@ Copies the previous shot's real latents into the start of this shot and masks th
 
 **Clip length:** use multiples of 3: **141**, **192**, **243**, **294** or **345** frames. Other lengths put the held audio off H3's audio grid and the sound builds up down the chain.
 
+**Checked before the render:** Context and Anchoring warn (in the console and as a pop-up) when the held audio would start off the grid, and when a Geiru Context Trim in the same workflow has an `overlap_frames` or `drop_last` that won't join the clips cleanly.
+
 **Joining:** with 39 / `drop_last` 17, the new shot's frames 0-21 are exact copies of the previous shot's 153-174. Either cut the last 39 frames off every clip except the last, or cut the last 17 off each clip and the first 22 off the next. [Seamless Video Combiner](https://github.com/roycho87/workflows/blob/main/workflows/seamless_video_combiner/clussy_origin_story.json) does it for you, sound included.
 
 ## Geiru Keystone
@@ -123,7 +125,7 @@ Meant for fast-motion scenes that need to be seamless. Use at least two blend st
 
 | Setting | Meaning |
 |---|---|
-| `context_length` / `context_overlap` | Window size and overlap in frames (17n + 5). |
+| `context_length` / `context_overlap` | Window size and overlap in frames (17n + 5). Other values are rounded down, with a warning before the render. |
 | `switch_step` | Steps each window renders on its own before the blended finish. |
 | `fuse_method` | How the blended steps average the windows (pyramid). |
 | `freenoise` | Reuses window 1's noise for every window: more consistent, motion can repeat. |
