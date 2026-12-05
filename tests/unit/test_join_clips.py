@@ -97,8 +97,16 @@ def read_back(path):
     samples = 0
     with av.open(path) as c:
         if c.streams.audio:
+            a = c.streams.audio[0]
             samples = sum(f.samples for f in c.decode(audio=0))
+            if a.duration:                  # read to the length the file gives, as a player does: older PyAV (18)
+                samples = min(samples, round(a.duration * a.time_base * a.rate))   # returns AAC's padding too
     return levels, samples, rate
+
+
+def same_length(samples, n):
+    """The sound is n samples long, give or take 1 ms: older FFmpeg (PyAV 18) times an mp4 in whole milliseconds."""
+    return abs(samples - n) <= SR // 1000
 
 
 def which(levels):
@@ -269,7 +277,7 @@ def test_join_the_saved_latents(out_dirs, caplog):
     levels, samples, rate = read_back(path)
     assert which(levels) == expected([1, 2, 3])
     colours_close(levels, expected([1, 2, 3]))
-    assert rate == FPS and samples == round(26 / FPS * SR)
+    assert rate == FPS and same_length(samples, round(26 / FPS * SR))
     assert sorted(os.listdir(out / "joined")) == ["take_00001_.mp4"]           # nothing half-written left
     text = logged(caplog)
     assert "clip 2 (2 of 3): kept frames 3-9 of 12" in text
@@ -293,7 +301,7 @@ def test_join_with_cross_faded_sound(out_dirs, caplog):
         save_clip(out, n)
     caplog.set_level("INFO")
     _, samples, _ = read_back(join(audio_blend_ms=40)["result"][0])
-    assert samples == round(26 / FPS * SR)                                    # the same length as a straight cut
+    assert same_length(samples, round(26 / FPS * SR))                         # the same length as a straight cut
     assert "2 joins cross-faded" in logged(caplog)
 
 
@@ -318,7 +326,7 @@ def test_join_saved_videos_cut_here(out_dirs):
     # read as BT.601 (untagged, as VHS saves), written as BT.709: off by twice the 8-bit rounding at most (a wrong
     # colour matrix is off by 10-30)
     colours_close(levels, expected([1, 2, 3]), tol=6)
-    assert samples == round(26 / FPS * SR)
+    assert same_length(samples, round(26 / FPS * SR))
 
 
 def test_join_trimmed_videos_as_they_are(out_dirs, caplog):
@@ -330,7 +338,7 @@ def test_join_trimmed_videos_as_they_are(out_dirs, caplog):
     caplog.set_level("INFO")
     levels, samples, _ = read_back(join(clips="vids", source="trimmed videos", audio_blend_ms=40, vae=None)["result"][0])
     assert which(levels) == [(1, t) for t in range(10)] + [(2, t) for t in range(7)]
-    assert samples == round(17 / FPS * SR) and "cross-faded" not in logged(caplog)
+    assert same_length(samples, round(17 / FPS * SR)) and "cross-faded" not in logged(caplog)
 
 
 def test_videos_use_their_own_frame_rate(out_dirs, caplog):
