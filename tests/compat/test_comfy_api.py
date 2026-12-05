@@ -250,6 +250,34 @@ def test_stub_save_path_matches_upstream(tmp_path):
                                                                                                    str(tmp_path))
 
 
+def test_stub_decodes_match_upstream():
+    """Geiru Join Clips decodes with ComfyUI's VAE Decode and VAE Decode Audio; the stubs copy them."""
+    import comfy.model_management as mm
+    import nodes
+    from comfy_extras import nodes_audio
+    stub_nodes, stub_audio = _stub("nodes.py"), _stub("comfy_extras/nodes_audio.py")
+
+    class VideoVAE:
+        def decode(self, x):                          # (B, C, T, H, W) -> (B, T*4, H*2, W*2, 3): 5-D, which the node flattens
+            return x[:, :3].movedim(1, -1).repeat_interleave(4, 1).repeat_interleave(2, 2).repeat_interleave(2, 3)
+
+    class AudioVAE:
+        audio_sample_rate = 32000
+
+        def decode(self, x):                          # (B, C, T) -> (B, T*8, 2)
+            return x[:, :2].movedim(1, -1).repeat_interleave(8, 1) * 3
+
+    v = torch.randn(1, 4, 3, 2, 5)
+    a, b = nodes.VAEDecode().decode(VideoVAE(), {"samples": v})[0], stub_nodes.VAEDecode().decode(VideoVAE(),
+                                                                                                    {"samples": v})[0]
+    assert a.shape == b.shape == (12, 4, 10, 3) and torch.equal(a, b)
+    s = torch.randn(1, 4, 6)
+    a, b = (m.vae_decode_audio(AudioVAE(), {"samples": s.clone()}) for m in (nodes_audio, stub_audio))
+    assert torch.equal(a["waveform"], b["waveform"]) and a["sample_rate"] == b["sample_rate"] == 32000
+    for name in ("throw_exception_if_processing_interrupted", "InterruptProcessingException"):
+        assert hasattr(mm, name)
+
+
 def test_stub_attention_and_layout_match_upstream():
     import comfy.ldm.minimax.model as h3
     import comfy.ops

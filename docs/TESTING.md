@@ -7,12 +7,13 @@ with plain PyTorch, so no GPU or model download is needed.
 
 | Area | File |
 |---|---|
-| Every module imports; the 13 nodes and the HTTP routes are registered | `tests/unit/test_import.py` |
+| Every module imports; the 14 nodes and the HTTP routes are registered | `tests/unit/test_import.py` |
 | Frame, latent and audio-step arithmetic; masks and packing helpers | `tests/unit/test_frame_math.py` |
 | Geiru Context and Geiru Anchoring: held latents, masks, audio windows, feathering, pass-through cases, the checks of the audio grid and of Context Trim's settings | `tests/unit/test_context_anchoring.py` |
 | Geiru Keystone (graft, restore, tack-on), Geiru Late Lock (mask function), Geiru Context Noise (ramp) | `tests/unit/test_keystone_latelock_noise.py` |
 | Balanced attention of Keystone Attention and Hybrid Windows, on every route, against a brute-force softmax | `tests/unit/test_balanced_attention.py` |
 | Geiru Context Trim: frames and sound | `tests/unit/test_trim.py` |
+| Geiru Join Clips: finding a chain's clips (latents, VHS and ComfyUI videos), the cut of each clip, sound on the whole video's timeline with cross-fades, joins written to H.264 and read back, refusals, Cancel (needs PyAV) | `tests/unit/test_join_clips.py` |
 | Geiru Save / Load Latent: round trip, naming, metadata, path guards | `tests/unit/test_latent_io.py` |
 | Clown Chain slots and same-origin guard, Geiru Shot Counter | `tests/unit/test_chain_and_counter.py` |
 | Hybrid Windows helpers, crash protection, Window Director folder, previews and routes | `tests/unit/test_hybrid_and_director.py` |

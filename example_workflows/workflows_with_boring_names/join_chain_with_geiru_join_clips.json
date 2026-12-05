@@ -1,0 +1,313 @@
+{
+  "id": "dc9a1195-d136-46e1-99ed-3e85f9c06949",
+  "revision": 0,
+  "last_node_id": 4,
+  "last_link_id": 2,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "VAELoader",
+      "pos": [
+        40,
+        60
+      ],
+      "size": [
+        270,
+        58
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [
+        {
+          "localized_name": "vae_name",
+          "name": "vae_name",
+          "type": "COMBO",
+          "widget": {
+            "name": "vae_name"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "localized_name": "VAE",
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            1
+          ]
+        }
+      ],
+      "title": "Load H3 video VAE",
+      "properties": {
+        "Node name for S&R": "VAELoader"
+      },
+      "widgets_values": [
+        "minimax_h3_video_vae_int8_convrot.safetensors"
+      ],
+      "widgets_values_named": {
+        "vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"
+      }
+    },
+    {
+      "id": 2,
+      "type": "VAELoader",
+      "pos": [
+        40,
+        200
+      ],
+      "size": [
+        270,
+        58
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        {
+          "localized_name": "vae_name",
+          "name": "vae_name",
+          "type": "COMBO",
+          "widget": {
+            "name": "vae_name"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "localized_name": "VAE",
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            2
+          ]
+        }
+      ],
+      "title": "Load H3 audio VAE",
+      "properties": {
+        "Node name for S&R": "VAELoader"
+      },
+      "widgets_values": [
+        "minimax_h3_audio_vae_fp32.safetensors"
+      ],
+      "widgets_values_named": {
+        "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+      }
+    },
+    {
+      "id": 3,
+      "type": "GeiruJoinClips",
+      "pos": [
+        420,
+        60
+      ],
+      "size": [
+        270,
+        421
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "localized_name": "clips",
+          "name": "clips",
+          "type": "STRING",
+          "widget": {
+            "name": "clips"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "source",
+          "name": "source",
+          "type": "COMBO",
+          "widget": {
+            "name": "source"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "overlap_frames",
+          "name": "overlap_frames",
+          "type": "INT",
+          "widget": {
+            "name": "overlap_frames"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "drop_last",
+          "name": "drop_last",
+          "type": "INT",
+          "widget": {
+            "name": "drop_last"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "fps",
+          "name": "fps",
+          "type": "FLOAT",
+          "widget": {
+            "name": "fps"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "first_clip",
+          "name": "first_clip",
+          "type": "INT",
+          "widget": {
+            "name": "first_clip"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "last_clip",
+          "name": "last_clip",
+          "type": "INT",
+          "widget": {
+            "name": "last_clip"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "audio_blend_ms",
+          "name": "audio_blend_ms",
+          "type": "INT",
+          "widget": {
+            "name": "audio_blend_ms"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "filename_prefix",
+          "name": "filename_prefix",
+          "type": "STRING",
+          "widget": {
+            "name": "filename_prefix"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "crf",
+          "name": "crf",
+          "type": "INT",
+          "widget": {
+            "name": "crf"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "vae",
+          "name": "vae",
+          "shape": 7,
+          "type": "VAE",
+          "link": 1
+        },
+        {
+          "localized_name": "audio_vae",
+          "name": "audio_vae",
+          "shape": 7,
+          "type": "VAE",
+          "link": 2
+        }
+      ],
+      "outputs": [
+        {
+          "localized_name": "video_path",
+          "name": "video_path",
+          "type": "STRING",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "GeiruJoinClips"
+      },
+      "widgets_values": [
+        "h3_ref2va/clip",
+        "latents",
+        39,
+        17,
+        24,
+        0,
+        0,
+        40,
+        "geiru_joined/joined",
+        19
+      ],
+      "widgets_values_named": {
+        "clips": "h3_ref2va/clip",
+        "source": "latents",
+        "overlap_frames": 39,
+        "drop_last": 17,
+        "fps": 24,
+        "first_clip": 0,
+        "last_clip": 0,
+        "audio_blend_ms": 40,
+        "filename_prefix": "geiru_joined/joined",
+        "crf": 19
+      }
+    },
+    {
+      "id": 4,
+      "type": "Note",
+      "pos": [
+        40,
+        360
+      ],
+      "size": [
+        360,
+        220
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "READ ME",
+      "properties": {},
+      "widgets_values": [
+        "Joins a finished Geiru Context chain into one video, sound included.\n\n1. clips: the chain's Save Latent filename_prefix (h3_ref2va/clip in Geiru Toneido Default).\n2. overlap_frames / drop_last: the same as Geiru Context and Context Trim (39 / 17).\n3. Press Run. The video goes to output/geiru_joined/.\n\nTo join saved clip videos instead, set source to videos (not cut yet) or trimmed videos (cut by Context Trim) and point clips at the video save's filename_prefix. The VAEs are not needed then.\n\nNot for chains with Geiru Anchoring or odd/even shots."
+      ],
+      "widgets_values_named": {
+        "text": "Joins a finished Geiru Context chain into one video, sound included.\n\n1. clips: the chain's Save Latent filename_prefix (h3_ref2va/clip in Geiru Toneido Default).\n2. overlap_frames / drop_last: the same as Geiru Context and Context Trim (39 / 17).\n3. Press Run. The video goes to output/geiru_joined/.\n\nTo join saved clip videos instead, set source to videos (not cut yet) or trimmed videos (cut by Context Trim) and point clips at the video save's filename_prefix. The VAEs are not needed then.\n\nNot for chains with Geiru Anchoring or odd/even shots."
+      },
+      "color": "#432",
+      "bgcolor": "#653"
+    }
+  ],
+  "links": [
+    [
+      1,
+      1,
+      0,
+      3,
+      10,
+      "VAE"
+    ],
+    [
+      2,
+      2,
+      0,
+      3,
+      11,
+      "VAE"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 1,
+      "offset": [
+        0,
+        0
+      ]
+    }
+  },
+  "version": 0.4
+}
