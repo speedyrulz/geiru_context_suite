@@ -999,3 +999,99 @@ def test_branch_takes_the_versions_along(out_dirs):
     assert [v for v, _ in wd._list_versions(b, 1)] == [1]
     assert _restore(1, 1, run="copy")[0] == 200 and _value(b, 1) == 1
     assert _value(wd._run_dir("take1"), 1) == 2                       # the original take is as it was
+
+
+# ---------------------------------------------------------------- F4: the take manager
+
+def _takes():
+    status, body = call(route("GET", "/geiru_window_director/takes"), FakeRequest("GET"))
+    assert status == 200
+    return {t["run"]: t for t in body["takes"]}, body
+
+
+def _delete(run, headers=SAME_ORIGIN):
+    return call(route("POST", "/geiru_window_director/delete"), FakeRequest("POST", headers=headers, body={"run": run}))
+
+
+def _size(d):
+    return sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(d) for f in fs)
+
+
+def test_takes_lists_each_take_with_its_size_and_last_change(out_dirs):
+    """F4: every take, newest change first, with how far it got and its size on disk."""
+    assert _takes()[1] == {"takes": [], "size": 0}                    # no folder yet
+    d = wd._run_dir("take1")
+    for _ in range(2):
+        _direct("approve")
+    os.utime(d, (1, 1))
+    for r, _, fs in os.walk(d):
+        for f in fs:
+            os.utime(os.path.join(r, f), (1_700_000_000, 1_700_000_000))
+    e = wd._run_dir("empty")                                # a folder with nothing in it yet
+    os.makedirs(os.path.join(wd._base_dir(), ".take2.branch-00ff"))    # a copy still being made
+    with open(os.path.join(wd._base_dir(), "notes.txt"), "w") as f:
+        f.write("not a take")
+    takes, body = _takes()
+    assert list(takes) == ["empty", "take1"]                # newest change first
+    t = takes["take1"]
+    assert (t["total"], t["made"], t["approved"], t["blended"], t["branched_from"]) == (3, 2, 1, False, None)
+    assert t["size"] == t["frees"] == _size(d) > 0 and t["changed"] == 1_700_000_000
+    assert takes["empty"]["size"] == 0 and takes["empty"]["made"] == 0 and takes["empty"]["changed"] >= int(os.path.getmtime(e))
+    assert body["size"] == _size(d)
+
+
+def test_takes_count_files_shared_with_a_branch_once(out_dirs):
+    """F4: a branch shares its files with the take it came from: deleting either frees only what's its own."""
+    d = wd._run_dir("take1")
+    for _ in range(3):
+        _direct("approve")
+    assert _branch({"run": "take1", "to": "take1_b"})[0] == 200
+    b = wd._run_dir("take1_b", make=False)
+    wd.run_directed({"run_name": "take1_b", "action": "reroll", "window": 3, "new_seed": True}, *_take())
+    takes, body = _takes()
+    shared = sum(os.path.getsize(os.path.join(d, f)) for f in os.listdir(d)
+                 if os.path.isfile(os.path.join(b, f)) and os.path.samefile(os.path.join(d, f), os.path.join(b, f)))
+    assert shared > 0
+    assert takes["take1"]["size"] == _size(d) and takes["take1"]["frees"] == _size(d) - shared
+    assert takes["take1_b"]["branched_from"] == "take1" and takes["take1_b"]["frees"] == _size(b) - shared
+    assert body["size"] == _size(d) + _size(b) - shared
+
+
+def test_delete_a_take(out_dirs):
+    """F4: Delete removes the take's folder and says what it gave back; the other takes stay."""
+    for _ in range(2):
+        _direct("approve")
+    d = wd._run_dir("take1", make=False)
+    wd._write_meta(wd._run_dir("take2"), {"total": 4, "approved": 4, "blended": True})
+    size = _size(d)
+    status, body = _delete("take1")
+    assert status == 200 and body["deleted"] == "take1" and body["freed"] == size
+    assert [t["run"] for t in body["takes"]] == ["take2"] and body["takes"][0]["blended"]
+    assert not os.path.exists(d) and os.listdir(wd._base_dir()) == ["take2"]     # nothing left behind
+
+
+@pytest.mark.parametrize("body,error", [
+    ({"run": "take9"}, "there's no take 'take9'"),
+    ({"run": "../take1"}, "there's no take '../take1'"),
+    ({"run": ".take1.branch-00ff"}, "there's no take"),
+    ({"run": ""}, "say which take"),
+    ({}, "say which take"),
+    (["take1"], "say which take"),
+])
+def test_delete_refuses(out_dirs, body, error):
+    wd._write_meta(wd._run_dir("take1"), {"total": 2})
+    os.makedirs(os.path.join(wd._base_dir(), ".take1.branch-00ff"))
+    status, out = call(route("POST", "/geiru_window_director/delete"),
+                       FakeRequest("POST", headers=SAME_ORIGIN, body=body))
+    assert status == 400 and error in out["error"]
+    assert os.path.isdir(wd._run_dir("take1", make=False))
+
+
+@pytest.mark.parametrize("headers", [
+    {"Host": "192.168.1.20:8188", "Origin": "http://evil.example"},
+    {"Host": "192.168.1.20:8188"},
+])
+def test_delete_refuses_other_sites(out_dirs, headers):
+    wd._write_meta(wd._run_dir("take1"), {"total": 2})
+    assert _delete("take1", headers)[0] == 403
+    assert os.path.isdir(wd._run_dir("take1", make=False))

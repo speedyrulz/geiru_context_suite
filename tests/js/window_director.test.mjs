@@ -308,3 +308,99 @@ test("F1: a Branch the server turns down on a blended take still says why", asyn
   await click(button(node, "Branch"));
   assert.match(text(node), /All 3 windows blended\. · 'take1_b' already exists/);
 });
+
+// ---------------------------------------------------------------- F4: the take manager
+
+const NOW = Math.floor(Date.now() / 1000);
+let TAKES;
+const rows = () => node._gwd.list.children.filter((c) => c.className.startsWith("gwd-take"));
+const row = (run) => rows().find((r) => r.children[0].textContent === run);
+
+function takesRoutes() {
+  TAKES = [
+    { run: "take1_b", total: 3, made: 3, approved: 3, blended: true, branched_from: "take1",
+      changed: NOW - 30, size: 300e6, frees: 120e6 },
+    { run: "take1", total: 3, made: 2, approved: 1, blended: false, branched_from: null,
+      changed: NOW - 7200, size: 250e6, frees: 70e6 },
+    { run: "old", total: 0, made: 0, approved: 0, blended: false, branched_from: null,
+      changed: NOW - 3 * 86400, size: 0, frees: 0 },
+  ];
+  api.routes["/geiru_window_director/takes"] = () => [200, { takes: TAKES, size: 3.7e9 }];
+  api.routes["/geiru_window_director/delete"] = (body) => {
+    const gone = TAKES.find((t) => t.run === body.run);
+    TAKES = TAKES.filter((t) => t !== gone);
+    return [200, { takes: TAKES, size: 1e9, deleted: body.run, freed: gone.frees }];
+  };
+}
+
+test("F4: Takes lists every take with how far it got, its size and its last change", async () => {
+  takesRoutes();
+  assert.equal(rows().length, 0);
+  await click(button(node, "Takes"));
+  assert.ok(button(node, "Takes").classList.contains("on"));
+  assert.match(text(node), /3 takes, 3\.7 GB on disk/);
+  assert.deepEqual(rows().map((r) => r.children[1].textContent), [
+    "3 windows, blended · 300 MB · just now",
+    "2 of 3 windows · 250 MB · 2 h ago",
+    "nothing made · 0 B · 3 days ago",
+  ]);
+  assert.ok(row("take1").className.includes("cur"));                  // this node's take
+  assert.match(row("take1_b").children[1].title, /frees 120 MB: the rest is shared with a branch · branched from 'take1'/);
+  await click(button(node, "Takes"));                                  // closes it
+  assert.equal(rows().length, 0);
+  assert.doesNotMatch(text(node), /takes, /);
+});
+
+test("F4: clicking a take switches the node to it", async () => {
+  takesRoutes();
+  await click(button(node, "Takes"));
+  row("take1_b").children[0].onclick({ stopPropagation() {} });
+  await settle();
+  assert.equal(widget(node, "run_name").value, "take1_b");
+  assert.ok(row("take1_b").className.includes("cur") && !row("take1").className.includes("cur"));
+  assert.equal(app.queued, 0);
+});
+
+test("F4: Delete asks first, says what it frees, and the list follows", async () => {
+  takesRoutes();
+  await click(button(node, "Takes"));
+  const del = (run) => row(run).children[2];
+  dialogs.answer = false;
+  await click(del("take1_b"));
+  assert.match(dialogs.confirm.at(-1), /Delete take 'take1_b' and its 3 windows for good\? It frees about 120 MB \(the rest is shared with a branch, which keeps it\)\./);
+  assert.equal(api.posted.filter(([p]) => p === "/geiru_window_director/delete").length, 0);
+  dialogs.answer = true;
+  await click(del("old"));
+  assert.match(dialogs.confirm.at(-1), /Delete take 'old' and it for good\? It frees about 0 B\./);
+  assert.deepEqual(api.posted.at(-1), ["/geiru_window_director/delete", { run: "old" }]);
+  assert.deepEqual(rows().map((r) => r.children[0].textContent), ["take1_b", "take1"]);
+  assert.match(text(node), /2 takes, 1\.0 GB on disk · 'old' deleted, 0 B freed/);
+});
+
+test("F4: deleting this node's own take empties its strip; not while it renders", async () => {
+  takesRoutes();
+  status = { ...status, approved: 1, pending: 2, thumbs: { 1: 5, 2: 6 } };
+  await refresh();
+  await click(button(node, "Takes"));
+  await click(button(node, "Run/Re-roll"));
+  assert.equal(row("take1").children[2].disabled, true);
+  assert.equal(row("take1_b").children[2].disabled, false);
+  row("take1_b").children[0].onclick({ stopPropagation() {} });       // no switching takes mid-render
+  await settle();
+  assert.equal(widget(node, "run_name").value, "take1");
+  await finish({ pending: 2 });
+  status = { ...status, total: 0, approved: 0, pending: 0, thumbs: {} };      // the server, once it's gone
+  await click(row("take1").children[2]);
+  assert.deepEqual(api.posted.filter(([p]) => p === "/geiru_window_director/delete"),
+                   [["/geiru_window_director/delete", { run: "take1" }]]);
+  assert.match(text(node), /Run once to see the windows/);
+});
+
+test("F4: a delete the server turns down says why", async () => {
+  takesRoutes();
+  api.routes["/geiru_window_director/delete"] = () => [400, { error: "there's no take 'old'" }];
+  await click(button(node, "Takes"));
+  await click(row("old").children[2]);
+  assert.match(text(node), /3 takes, 3\.7 GB on disk · there's no take 'old'/);
+  assert.equal(rows().length, 3);
+});

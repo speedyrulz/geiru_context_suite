@@ -385,6 +385,65 @@ def _branch(src_name, dst_name):
     return dst_safe, linked
 
 
+# ---------------------------------------------------------------- the take manager
+
+def _takes():
+    """Every take in the output folder, newest change first: [{run, total, made, approved, blended, files, size,
+    frees, changed, branched_from}]. size counts a file shared with another take (Branch, hard links) once; frees is
+    what deleting the take gives back (its files no other take shares). -> (takes, bytes on disk for all of them)."""
+    base = _base_dir()
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return [], 0
+    seen = {}                    # file on disk -> (size, takes that have it)
+    takes = []
+    for name in names:
+        d = os.path.join(base, name)
+        if name.startswith(".") or not os.path.isdir(d):       # a copy or save still being made
+            continue
+        files, changed = set(), os.path.getmtime(d)
+        for root, _dirs, fs in os.walk(d):
+            for f in fs:
+                p = os.path.join(root, f)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                key = (st.st_dev, st.st_ino) if st.st_ino else p        # no inode numbers: every file its own
+                files.add(key)
+                seen.setdefault(key, [st.st_size, set()])[1].add(name)
+                changed = max(changed, st.st_mtime)
+        meta = _read_meta(d) or {}
+        takes.append({"run": name, "total": int(meta.get("total", 0) or 0),
+                      "made": max(int(meta.get("approved", 0) or 0), int(meta.get("pending", 0) or 0)),
+                      "approved": int(meta.get("approved", 0) or 0), "blended": bool(meta.get("blended", False)),
+                      "branched_from": meta.get("branched_from"), "changed": int(changed), "files": files})
+    for t in takes:
+        files = t.pop("files")
+        t["size"] = sum(seen[k][0] for k in files)
+        t["frees"] = sum(seen[k][0] for k in files if len(seen[k][1]) == 1)
+    takes.sort(key=lambda t: (-t["changed"], t["run"]))
+    return takes, sum(size for size, _ in seen.values())
+
+
+def _delete_take(name):
+    """Delete take name's folder. -> the bytes it gave back."""
+    safe = _safe_name(name)
+    d = _run_dir(safe, make=False)
+    if str(name) != safe or not os.path.isdir(d):
+        raise ValueError(f"there's no take '{name}'")
+    frees = next((t["frees"] for t in _takes()[0] if t["run"] == safe), 0)
+    # renamed out of the way first: a delete cut short leaves a hidden folder, not half a take
+    gone = os.path.join(_base_dir(), f".{safe}.delete-{os.urandom(4).hex()}")
+    os.replace(d, gone)
+    shutil.rmtree(gone, ignore_errors=True)
+    _CACHE.clear()
+    _CACHE_DIR[0] = None
+    logging.info(f"[{WHO}] take '{safe}' deleted")
+    return frees
+
+
 # ---------------------------------------------------------------- little previews for the strip
 
 THUMB_PNG = "_thumb.png"        # the window's first frame, shown in its square
@@ -1045,6 +1104,28 @@ try:
         status = _status(meta, name, msg)
         _send(status)                              # other tabs on the same take
         return web.json_response(status)
+
+    @PromptServer.instance.routes.get("/geiru_window_director/takes")
+    async def _route_takes(request):
+        takes, size = await asyncio.get_running_loop().run_in_executor(None, _takes)
+        return web.json_response({"takes": takes, "size": size})
+
+    @PromptServer.instance.routes.post("/geiru_window_director/delete")
+    @same_origin                                   # it deletes a folder: same-origin requests only
+    async def _route_delete(request):
+        try:
+            body = await request.json()
+        except Exception:
+            body = None
+        if not isinstance(body, dict) or not str(body.get("run") or "").strip():
+            return web.json_response({"error": "say which take (run) to delete"}, status=400)
+        loop = asyncio.get_running_loop()
+        try:
+            frees = await loop.run_in_executor(None, _delete_take, str(body["run"]))
+        except (ValueError, OSError) as e:
+            return web.json_response({"error": str(e)}, status=400)
+        takes, size = await loop.run_in_executor(None, _takes)
+        return web.json_response({"takes": takes, "size": size, "deleted": str(body["run"]), "freed": frees})
 
     @PromptServer.instance.routes.post("/geiru_window_director/branch")
     @same_origin                                   # it writes files: same-origin requests only

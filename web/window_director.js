@@ -37,6 +37,15 @@ const CSS = `
 .gwd-ver{height:30px;min-width:30px;border-radius:3px;border:2px solid #555;background:#2a2a2a center/cover;cursor:pointer;box-sizing:border-box;font-size:10px;color:#fff;text-shadow:0 0 3px #000,0 0 2px #000;padding:1px 3px;}
 .gwd-ver:hover{border-color:#ddd;}
 .gwd-ver.off{opacity:.4;cursor:default;}
+.gwd-takes{display:flex;flex-direction:column;gap:2px;border:1px solid #555;border-radius:4px;padding:4px;background:#1e1e1e;font-size:11px;}
+.gwd-takes:empty{display:none;}
+.gwd-take{display:flex;align-items:center;gap:6px;padding:1px 2px;border-radius:3px;}
+.gwd-take.cur{background:#2c3442;}
+.gwd-take .n{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;}
+.gwd-take .n:hover{text-decoration:underline;}
+.gwd-take .d{opacity:.75;white-space:nowrap;}
+.gwd-take button{cursor:pointer;border:1px solid #555;background:#2a2a2a;color:#ddd;border-radius:3px;padding:1px 6px;font:11px sans-serif;}
+.gwd-take button:disabled{opacity:.4;cursor:default;}
 .gwd-pop{position:fixed;z-index:10000;pointer-events:none;border:2px solid #555;border-radius:4px;background:#111;box-shadow:0 4px 14px rgba(0,0,0,.6);}
 .gwd-pop img{display:block;width:256px;height:auto;}
 .gwd-pop div{font:11px sans-serif;color:#ddd;padding:2px 4px;}
@@ -218,6 +227,122 @@ async function restore(node, t, ver) {
   paint(node);
 }
 
+// the take manager: every take in the output folder, its size on disk and last change; open one, delete old ones
+function bytes(n) {
+  n = Math.max(0, n || 0);
+  if (n >= 1e9) return `${(n / 1e9).toFixed(1)} GB`;
+  if (n >= 1e6) return `${Math.round(n / 1e6)} MB`;
+  if (n >= 1e3) return `${Math.round(n / 1e3)} KB`;
+  return `${n} B`;
+}
+function ago(t) {
+  const s = Math.max(0, Date.now() / 1000 - (t || 0));
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  const d = Math.floor(s / 86400);
+  return `${d} day${d > 1 ? "s" : ""} ago`;
+}
+function takeState(t) {
+  if (!t.total) return "nothing made";
+  if (t.blended) return `${t.total} windows, blended`;
+  return `${t.made} of ${t.total} windows`;
+}
+
+async function loadTakes(node) {
+  const g = node._gwd;
+  try {
+    const r = await api.fetchApi("/geiru_window_director/takes");
+    g.takes = r.ok ? await r.json() : { error: `couldn't list the takes (${r.status})` };
+  } catch (err) {
+    g.takes = { error: "couldn't list the takes - is ComfyUI running?" };
+  }
+  paintTakes(node);
+}
+
+function openTake(node, run) {
+  const g = node._gwd;
+  if (g.awaiting) return;
+  const w = W(node, "run_name");
+  if (w) w.value = run;
+  g.directing = false;
+  node.setDirtyCanvas?.(true, true);
+  refresh(node);
+}
+
+async function deleteTake(node, t) {
+  const g = node._gwd;
+  const mine = t.run === safe(runName(node));
+  if (mine && g.awaiting) return;
+  const shared = t.frees < t.size ? " (the rest is shared with a branch, which keeps it)" : "";
+  const what = t.total ? `its ${t.made} window${t.made === 1 ? "" : "s"}` : "it";
+  if (!confirm(`Delete take '${t.run}' and ${what} for good? It frees about ${bytes(t.frees)}${shared}.`)) return;
+  try {
+    const r = await api.fetchApi("/geiru_window_director/delete", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ run: t.run }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (r.ok && j.takes) g.takes = { ...j, note: `'${t.run}' deleted, ${bytes(j.freed)} freed` };
+    else g.takes = { ...(g.takes || {}), note: j.error || `couldn't delete it (${r.status})` };
+  } catch (err) {
+    g.takes = { ...(g.takes || {}), note: "couldn't delete it - is ComfyUI running?" };
+  }
+  if (mine) refresh(node);         // this node's take is gone: its strip empties
+  else paintTakes(node);
+}
+
+function paintTakes(node) {
+  const g = node._gwd;
+  g.takesB.classList.toggle("on", !!g.takesOpen);
+  g.list.innerHTML = "";
+  if (!g.takesOpen) return;
+  const L = g.takes;
+  const head = document.createElement("div");
+  if (!L) head.textContent = "Looking for takes…";
+  else if (L.error) head.textContent = L.error;
+  else {
+    const n = (L.takes || []).length;
+    head.textContent = (n ? `${n} take${n > 1 ? "s" : ""}, ${bytes(L.size)} on disk` : "No takes saved yet.")
+                       + (L.note ? ` · ${L.note}` : "");
+  }
+  g.list.appendChild(head);
+  const cur = safe(runName(node));
+  const busy = !!g.awaiting;
+  for (const t of L?.takes || []) {
+    const row = document.createElement("div");
+    row.className = "gwd-take" + (t.run === cur ? " cur" : "");
+    const name = document.createElement("span");
+    name.className = "n";
+    name.textContent = t.run;
+    name.title = t.run === cur ? `'${t.run}': this node's take`
+               : busy ? `'${t.run}' · not while a window is rendering` : `Switch this node to take '${t.run}'`;
+    name.onclick = (e) => { e.stopPropagation(); if (t.run !== cur) openTake(node, t.run); };
+    const d = document.createElement("span");
+    d.className = "d";
+    d.textContent = `${takeState(t)} · ${bytes(t.size)} · ${ago(t.changed)}`;
+    d.title = (t.frees < t.size ? `deleting it frees ${bytes(t.frees)}: the rest is shared with a branch`
+                                : `deleting it frees ${bytes(t.frees)}`)
+              + (t.branched_from ? ` · branched from '${t.branched_from}'` : "");
+    const del = document.createElement("button");
+    del.textContent = "Delete";
+    del.disabled = busy && t.run === cur;
+    del.title = del.disabled ? "Not while this take is rendering" : `Delete take '${t.run}' (asks first)`;
+    del.onclick = (e) => { e.stopPropagation(); deleteTake(node, t); };
+    row.append(name, d, del);
+    g.list.appendChild(row);
+  }
+  fit(node);
+}
+
+// a node that grew for a list that's gone: bring it back down to what it needs, once it's laid out
+function shrink(node, tries = 60) {
+  requestAnimationFrame(() => {
+    if (!node._gwd || contentHeight(node._gwd.root) == null) { if (tries > 0) shrink(node, tries - 1); return; }
+    const min = node.computeSize?.();
+    if (min && node.size[1] > min[1] + 40) { node.setSize([node.size[0], min[1]]); node.setDirtyCanvas?.(true, true); }
+  });
+}
+
 // the row under the strip: the selected window's earlier versions, newest first
 function paintVersions(node, sel) {
   const g = node._gwd;
@@ -316,6 +441,7 @@ function paint(node) {
                          : "Once every window is made: the blended last steps over the whole video.";
   g.reset.disabled = busy;
   g.branch.disabled = busy || !total;
+  if (g.takesOpen) paintTakes(node);
   // Stop always gives the buttons back, even when a run never reports back (say it was deleted from the queue)
   const stop = !!(g.directing || busy);
   g.direct.textContent = stop ? "Stop" : "Direct";
@@ -498,8 +624,10 @@ app.registerExtension({
       const branchB = mk("Branch", "Copy this take to a new run name and carry on in the copy: Rewind or Replace there "
                                    + "to try another way, and this take stays as it is. The copy shares the window "
                                    + "files on disk until a window is made again. Doesn't queue anything.");
+      const takesB = mk("Takes", "List the saved takes with their size on disk and last change: switch this node to "
+                                 + "one, or delete old ones. Doesn't queue anything.");
       const reset = mk("Reset", "Clear this run's saved windows. Doesn't queue anything.");
-      const rows = [[approve, reroll], [rewind, replace], [direct, blend], [branchB, reset]].map((bs) => {
+      const rows = [[approve, reroll], [rewind, replace], [direct, blend], [branchB, takesB, reset]].map((bs) => {
         const row = document.createElement("div");
         row.className = "gwd-row";
         row.append(...bs);
@@ -511,20 +639,31 @@ app.registerExtension({
       strip.className = "gwd-strip";
       const vers = document.createElement("div");
       vers.className = "gwd-vers";
-      root.append(...rows, meta, strip, vers);
+      const list = document.createElement("div");
+      list.className = "gwd-takes";
+      root.append(...rows, meta, strip, vers, list);
       swallow(root);
       const dom = this.addDOMWidget("window_director", "GEIRU_WINDOW_DIRECTOR", root, {
         serialize: false,
         getMinHeight: () => contentHeight(root) ?? 150,
       });
       dom.computeSize = (width) => [width, contentHeight(root) ?? 150];
-      this._gwd = { root, status: null, awaiting: false, directing: false, meta, strip, vers, approve, reroll, rewind, replace, direct, blend, branch: branchB, reset };
+      this._gwd = { root, status: null, awaiting: false, directing: false, meta, strip, vers, list, takesB, takesOpen: false, takes: null, approve, reroll, rewind, replace, direct, blend, branch: branchB, reset };
       approve.onclick = (e) => { e.stopPropagation(); this._gwd.directing = false; press(this, "approve"); };
       reroll.onclick = (e) => { e.stopPropagation(); this._gwd.directing = false; press(this, "reroll"); };
       rewind.onclick = (e) => { e.stopPropagation(); this._gwd.directing = false; press(this, "rewind"); };
       replace.onclick = (e) => { e.stopPropagation(); this._gwd.directing = false; press(this, "replace"); };
       blend.onclick = (e) => { e.stopPropagation(); this._gwd.directing = false; press(this, "blend"); };
       branchB.onclick = (e) => { e.stopPropagation(); branch(this); };
+      takesB.onclick = (e) => {
+        e.stopPropagation();
+        const g = this._gwd;
+        g.takesOpen = !g.takesOpen;
+        g.takes = null;
+        paintTakes(this);
+        if (g.takesOpen) loadTakes(this);
+        else shrink(this);
+      };
       direct.onclick = (e) => {
         e.stopPropagation();
         if (this._gwd.awaiting) { stop(this); return; }
@@ -584,13 +723,7 @@ app.registerExtension({
       hideWidget(W(this, "rewind_to_window"));
       { const kls = W(this, "keep_late_steps"); if (kls) kls.label = "\u{1F388} keep_late_steps"; }   // 🎈 = same for the whole take
       if (this._gwd) { this._gwd.awaiting = false; refresh(this); }
-      // a node saved while it was growing: bring it back down to what it needs, once it's laid out
-      const shrink = (tries) => requestAnimationFrame(() => {
-        if (!this._gwd || contentHeight(this._gwd.root) == null) { if (tries > 0) shrink(tries - 1); return; }
-        const min = this.computeSize?.();
-        if (min && this.size[1] > min[1] + 40) { this.setSize([this.size[0], min[1]]); this.setDirtyCanvas?.(true, true); }
-      });
-      shrink(60);
+      shrink(this);            // a node saved while it was growing
       return r;
     };
   },

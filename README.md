@@ -163,6 +163,7 @@ model → Geiru Hybrid Windows → Geiru Window Director → guider / sampler �
 | **Direct** | Approves on a loop until every window is made, then presses Blend all if `blend_when_done` is on. |
 | **Blend all** | Runs the blended last steps over the whole video (**Join all** with `bypass_blend` on). |
 | **Branch** | Copies this take to a new run name and carries on in the copy. Rewind or Replace there to try another way; the original take stays as it is. The copy shares the window files on disk until a window is made again. |
+| **Takes** | Lists every saved take with how far it got, its size on disk and its last change. Click one to switch this node to it; **Delete** removes an old one (it asks first, and says how much it frees: a branch shares files with the take it came from until a window is made again). |
 | **Reset** | Clears this run's saved windows. |
 
 The strip shows one square per window (green = approved, yellow = ready, blue = rendering). Hover over a square to play a rough preview of that window. The line above it shows the step being rendered and, once a window is made, about how long the others will take.
