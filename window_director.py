@@ -296,10 +296,12 @@ def _restore(name, t, v):
     msg = f"window {t}: version {int(v)} put back"
     if made > t and not keeps:
         _drop_from(folder, t + 1)
-        msg += f"; windows {t + 1}-{made} were made on the other one and are dropped"
+        msg += (f"; window {made} was made on the other one and is dropped" if made == t + 1 else
+                f"; windows {t + 1}-{made} were made on the other one and are dropped")
         meta.update(approved=t - 1, pending=t)
     elif made > t:
-        msg += f"; it hands windows {t + 1}-{made} the same frames, so they're kept"
+        msg += (f"; it hands window {made} the same frames, so it's kept" if made == t + 1 else
+                f"; it hands windows {t + 1}-{made} the same frames, so they're kept")
     if meta.get("blended"):
         msg += " - Blend all again"
     meta.update(blended=False, joined=False)

@@ -12,6 +12,7 @@ const DIRECT_BLEND_TIP = "Approve on a loop until every window is made, then Ble
 
 const CSS = `
 .gwd{display:flex;flex-direction:column;gap:6px;color:#ddd;font:12px/1.3 sans-serif;width:100%;box-sizing:border-box;padding:2px 0 4px;}
+.gwd>*{flex-shrink:0;}
 .gwd-row{display:flex;gap:6px;}
 .gwd-row button{flex:1;cursor:pointer;border:1px solid #555;background:#2a2a2a;color:#ddd;border-radius:4px;padding:6px 4px;font:12px sans-serif;}
 .gwd-row button:hover{background:#3a3a3a;}
@@ -116,6 +117,7 @@ async function branch(node) {
       g.status = j;
       node.setDirtyCanvas?.(true, true);
       paint(node);
+      takesChanged(node);
       return;
     }
     msg = j.error || `couldn't copy it (${r.status})`;
@@ -206,8 +208,10 @@ async function restore(node, t, ver) {
   const made = Math.max(s.approved | 0, s.pending | 0);
   let q = `Put back version ${ver.v} of window ${t}? The window there now is kept as an earlier version, so this can be undone.`;
   if (made > t) {
-    q += ver.keeps_later ? ` Windows ${t + 1}–${made} are kept: it hands them the same frames.`
-                         : ` Windows ${t + 1}–${made} were made on the window there now, so they are dropped.`;
+    const one = made === t + 1;
+    const them = one ? `Window ${made}` : `Windows ${t + 1}–${made}`;
+    q += ver.keeps_later ? ` ${them} ${one ? "is" : "are"} kept: this version hands ${one ? "it" : "them"} the same frames.`
+                         : ` ${them} ${one ? "was" : "were"} made on the window there now, so ${one ? "it is" : "they are"} dropped.`;
   }
   if (s.blended) q += " Blend all needs pressing again afterwards.";
   if (!confirm(q)) return;
@@ -225,6 +229,11 @@ async function restore(node, t, ver) {
   }
   g.status = { ...(g.status || {}), msg, error: true };     // shown even on a blended take
   paint(node);
+}
+
+// the open take list, again: after a branch, a reset or a run, sizes and takes change
+function takesChanged(node) {
+  if (node._gwd?.takesOpen) loadTakes(node);
 }
 
 // the take manager: every take in the output folder, its size on disk and last change; open one, delete old ones
@@ -367,6 +376,7 @@ function paintVersions(node, sel) {
     const b = document.createElement("div");
     b.className = "gwd-ver" + (busy ? " off" : "");
     b.textContent = `v${ver.v}`;
+    if (g.status?.aspect > 0) b.style.width = `${Math.max(20, Math.min(80, Math.round(30 * g.status.aspect)))}px`;
     b.style.backgroundImage = `url("${thumbURL(node, sel, "png", ver.saved || 0, ver.v)}")`;
     b.title = busy ? `window ${sel}, version ${ver.v} · not while a window is rendering` : versionTip(sel, ver);
     b.onmouseenter = (e) => showPop(node, sel, ver.saved || 0, e, ver.v);
@@ -564,6 +574,7 @@ function done(ok, e) {
   g.rendering = 0;
   live = null;
   if (!ok) { g.directing = false; refresh(node); }
+  takesChanged(node);
   const s = g.status || {};
   if (g.directing) {
     const made = Math.max(s.approved | 0, s.pending | 0);
@@ -690,6 +701,7 @@ app.registerExtension({
           if (r.ok) this._gwd.status = await r.json();
         } catch (err) { /* ignore */ }
         paint(this);
+        takesChanged(this);
       };
       for (const name of ["run_name", "rewind_to_window", "bypass_blend", "blend_when_done"]) {
         const w = W(this, name);

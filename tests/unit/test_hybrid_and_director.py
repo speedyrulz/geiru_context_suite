@@ -932,7 +932,7 @@ def test_restore_after_replace_keeps_the_later_windows(out_dirs):
     rows = wd._status(meta, "take1")["versions"]["2"]
     assert [(r["v"], r["why"], r["keeps_later"]) for r in rows] == [(1, "replace", True)]
     status, body = _restore(2, 1)
-    assert status == 200 and "it hands windows 3-3 the same frames, so they're kept" in body["msg"]
+    assert status == 200 and "it hands window 3 the same frames, so it's kept" in body["msg"]
     assert _windows(d) == ["window_001.pt", "window_002.pt", "window_003.pt"]
     assert (body["approved"], body["pending"]) == (3, 0) and _value(d, 2) == 2
 

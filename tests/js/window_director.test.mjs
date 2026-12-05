@@ -264,10 +264,10 @@ test("F2: clicking a version asks first, says what happens to the later windows,
   await select(2);
   dialogs.answer = false;
   await click(versions()[0]);
-  assert.match(dialogs.confirm.at(-1), /Put back version 2 of window 2\? .* can be undone\. Windows 3–3 were made on the window there now, so they are dropped\./);
+  assert.match(dialogs.confirm.at(-1), /Put back version 2 of window 2\? .* can be undone\. Window 3 was made on the window there now, so it is dropped\./);
   assert.equal(api.posted.filter(([p]) => p === "/geiru_window_director/restore").length, 0);
   await click(versions()[1]);
-  assert.match(dialogs.confirm.at(-1), /Windows 3–3 are kept: it hands them the same frames\./);
+  assert.match(dialogs.confirm.at(-1), /Window 3 is kept: this version hands it the same frames\./);
   dialogs.answer = true;
   await click(versions()[0]);
   assert.deepEqual(api.posted.at(-1), ["/geiru_window_director/restore", { run: "take1", t: 2, v: 2 }]);
@@ -403,4 +403,27 @@ test("F4: a delete the server turns down says why", async () => {
   await click(row("old").children[2]);
   assert.match(text(node), /3 takes, 3\.7 GB on disk · there's no take 'old'/);
   assert.equal(rows().length, 3);
+});
+
+test("F4: an open take list follows a Branch and a finished run", async () => {
+  takesRoutes();
+  status = { ...status, approved: 1, pending: 2 };
+  await refresh();
+  await click(button(node, "Takes"));
+  const lists = () => api.posted.filter(([p]) => p === "/geiru_window_director/takes").length;
+  const before = lists();
+  api.routes["/geiru_window_director/branch"] = () => [200, { ...status, run: "take1_c", msg: "copied" }];
+  TAKES.push({ run: "take1_c", total: 3, made: 2, approved: 1, blended: false, branched_from: "take1",
+               changed: NOW, size: 250e6, frees: 0 });
+  dialogs.text = "take1_c";
+  await click(button(node, "Branch"));
+  assert.equal(lists(), before + 1);
+  assert.ok(row("take1_c").className.includes("cur"));
+  await click(button(node, "Run/Re-roll"));
+  await finish({ pending: 2 });
+  assert.equal(lists(), before + 2);
+  await click(button(node, "Takes"));                                  // closed: nothing fetched
+  await click(button(node, "Run/Re-roll"));
+  await finish({ pending: 2 });
+  assert.equal(lists(), before + 2);
 });
