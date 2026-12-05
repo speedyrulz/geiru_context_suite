@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.3.0
+
+New features, mostly for Geiru Window Director. Renders are unchanged, and saved workflows keep their settings: the new settings are optional and start off as before.
+
+### Geiru Window Director
+- **Earlier versions of each window.** A window made again (Re-roll, Rewind, Replace) no longer overwrites the one before for good. The last `versions_kept` (default 3) of each window are kept. Click a window in the strip to see them under it, hover over one to play it, click it to put it back. Putting one back keeps the window there now as an earlier version, so it can be undone, and renders nothing. A version set aside by Replace hands the next window the same frames, so the windows after it are kept; after any other, they're dropped, as after a Rewind.
+- **Branch** copies the take to a new run name (`take1` → `take1_b`) and carries on in the copy. Rewind or Replace there to try another way; the original stays as it is. The copy shares the window files on disk until a window is made again.
+- **Takes** lists every saved take with how far it got, its size on disk and its last change. Click one to switch to it; Delete removes an old one, after asking, and says how much disk it frees (files a branch shares are counted once).
+- **`blend_when_done`:** Direct also presses Blend all (or Join all) once every window is made, so a take can run from start to finish unattended.
+- **Progress:** the status line shows the window and sampler step being rendered, and once a window is made, about how long a window takes and how long the rest would.
+- Error messages from the buttons show on a blended take too.
+
+### Geiru Hybrid Windows
+- After each window, the console says how long it took and about how long the rest will take (the blend included). The run ends with its total time.
+
+### Setting checks before the render
+Mistakes that only showed after the render are now said before the sampler starts, in the console and as a pop-up in ComfyUI:
+- **Geiru Context / Anchoring** with `hold_audio`: held audio that starts off H3's audio grid (every 3rd frame), which makes the sound slip a little more with each shot.
+- **Geiru Context Trim** in the same workflow: an `overlap_frames` other than Context's `head_frames` / Anchoring's `tail_frames` (every join repeats or skips frames), or a `drop_last` that makes the join cut to frames the clip made fresh. Values linked in from other nodes aren't known before the run and are skipped.
+- **Geiru Hybrid Windows:** a `context_length` or `context_overlap` that isn't 17n + 5, with the size it uses instead.
+
+### Checked
+- Unit tests for every route and file change (Python, on stub and real ComfyUI), and the buttons against a fake frontend (JavaScript).
+- A pass in the real ComfyUI frontend 1.60.3 (ComfyUI on the CPU, headless Chromium) over takes made on disk: the versions row, Restore, Takes and Delete, Branch's name dialog and the warning pop-up. It found the status line drawn over by the strip when it wrapped to two lines; fixed.
+- Not checked on a GPU. These features don't change how a window is rendered, but a take hasn't been directed end to end with them on a real model.
+
 ## 1.2.1
 
 Code clean-up with the same output: seeded renders give the same latents as 1.2.0. Saved workflows keep their settings.

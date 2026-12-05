@@ -87,4 +87,8 @@ def test_routes_registered():
         ("GET", "/geiru_window_director/status"),
         ("GET", "/geiru_window_director/thumb"),
         ("POST", "/geiru_window_director/reset"),
+        ("POST", "/geiru_window_director/branch"),
+        ("POST", "/geiru_window_director/restore"),
+        ("GET", "/geiru_window_director/takes"),
+        ("POST", "/geiru_window_director/delete"),
     }

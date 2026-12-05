@@ -9,7 +9,7 @@ with plain PyTorch, so no GPU or model download is needed.
 |---|---|
 | Every module imports; the 13 nodes and the HTTP routes are registered | `tests/unit/test_import.py` |
 | Frame, latent and audio-step arithmetic; masks and packing helpers | `tests/unit/test_frame_math.py` |
-| Geiru Context and Geiru Anchoring: held latents, masks, audio windows, feathering, pass-through cases | `tests/unit/test_context_anchoring.py` |
+| Geiru Context and Geiru Anchoring: held latents, masks, audio windows, feathering, pass-through cases, the checks of the audio grid and of Context Trim's settings | `tests/unit/test_context_anchoring.py` |
 | Geiru Keystone (graft, restore, tack-on), Geiru Late Lock (mask function), Geiru Context Noise (ramp) | `tests/unit/test_keystone_latelock_noise.py` |
 | Balanced attention of Keystone Attention and Hybrid Windows, on every route, against a brute-force softmax | `tests/unit/test_balanced_attention.py` |
 | Geiru Context Trim: frames and sound | `tests/unit/test_trim.py` |
@@ -17,7 +17,7 @@ with plain PyTorch, so no GPU or model download is needed.
 | Clown Chain slots and same-origin guard, Geiru Shot Counter | `tests/unit/test_chain_and_counter.py` |
 | Hybrid Windows helpers, crash protection, Window Director folder, previews and routes | `tests/unit/test_hybrid_and_director.py` |
 | `tools/compare_latents.py` | `tests/unit/test_compare_latents.py` |
-| The browser scripts: every `web/*.js` parses, and the Chain and Window Director buttons work against a fake ComfyUI frontend (needs `node`, skipped without it) | `tests/unit/test_web_js.py`, `tests/js/*.test.mjs` |
+| The browser scripts: every `web/*.js` parses, the Chain and Window Director buttons work against a fake ComfyUI frontend, and setting checks show as pop-ups (needs `node`, skipped without it) | `tests/unit/test_web_js.py`, `tests/js/*.test.mjs` |
 | ComfyUI internals the pack relies on, and that the test stubs still behave like upstream | `tests/compat/test_comfy_api.py` |
 
 The balanced-attention reference takes q, k and v from the stock H3 attention block, so a change upstream in how

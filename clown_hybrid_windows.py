@@ -33,6 +33,7 @@ import copy
 import inspect
 import logging
 import os
+import time
 
 import torch
 
@@ -43,7 +44,7 @@ import comfy.model_sampling
 import comfy.patcher_extension
 import comfy.utils
 
-from .nodes import _split
+from .nodes import _split, _warn
 from .geiru_balanced_attention import add_keystone_attention, parse_blocks, _ranges, LIGHTING_BLOCKS, BLOCK_MODES as KA_BLOCK_MODES
 
 KA_TAKE_FROM = ["context slice", "whole pie"]
@@ -253,9 +254,67 @@ def _clear_progress():
 HYBRID = "hybrid"
 
 
+def _secs(s):
+    """A duration for the console: 41 s, 3 min 20 s, 1 h 05 min."""
+    s = max(0, int(round(s)))
+    if s < 60:
+        return f"{s} s"
+    if s < 3600:
+        return f"{s // 60} min {s % 60:02d} s"
+    return f"{s // 3600} h {s % 3600 // 60:02d} min"
+
+
+class _Clock:
+    """Seconds per sampler step, from the windows made so far, for "about N min left". The first window is left
+    out once there are others: it pays for warming up (loading, compiling)."""
+
+    def __init__(self):
+        self.rates = []
+
+    def add(self, seconds, steps):
+        if steps > 0:
+            self.rates.append(seconds / steps)
+
+    def per_step(self):
+        r = self.rates[1:] or self.rates
+        return sum(r) / len(r) if r else None
+
+
+def _eta(per_step, window_steps, blend_steps, windows_left):
+    """ " - about 12 min 30 s left (13 more windows, then the blend)", or "" without a rate yet. The blend runs every
+    window at each of its steps, so it costs blend_steps x the number of windows."""
+    if per_step is None or not (window_steps or blend_steps):
+        return ""
+    left = f" - about {_secs(per_step * (window_steps + blend_steps))} left"
+    if windows_left:
+        more = f"{windows_left} more window" + ("s" if windows_left != 1 else "")
+        return left + f" ({more}" + (", then the blend)" if blend_steps else ")")
+    return left + " for the blend"
+
+
 def _video_latent_t(frames):
     """H3 pixel frames (17n + 5) -> video latents (5n + 2)."""
     return ((int(frames) - 5) // 17) * 5 + 2
+
+
+def _frames_of_t(latents):
+    """Video latents (5n + 2) -> H3 pixel frames (17n + 5)."""
+    return ((int(latents) - 2) // 5) * 17 + 5
+
+
+def _check_window_frames(context_length, context_overlap, length, overlap):
+    """Window sizes that aren't 17n + 5 are rounded down to it, and an overlap as long as the window is cut to
+    leave room for new frames. Said before the render, with what's used instead."""
+    for name, asked, used in (("context_length", context_length, _frames_of_t(length)),
+                              ("context_overlap", context_overlap, _frames_of_t(overlap))):
+        if int(asked) == used:
+            continue
+        if name == "context_overlap" and (int(asked) - 5) % 17 == 0:
+            _warn(WHO, f"context_overlap {int(asked)} leaves no new frames in a {_frames_of_t(length)}-frame "
+                       f"window, so {used} is used. Make it smaller than context_length.")
+        else:
+            _warn(WHO, f"{name} {int(asked)} isn't 17n + 5 (5, 22, 39, 56 ...), so {used} is used. Set it to {used} "
+                       f"or {used + 17}.")
 
 
 def _ix(dim, ids):
@@ -589,6 +648,12 @@ def _hybrid(executor, guider, sigmas, extra_args, callback, noise, latent_image,
 
         def cb(step, x0, x, total):
             guess["x0"] = x0
+            hook = getattr(h, "step_hook", None)          # Window Director: the step on its strip
+            if hook is not None:
+                try:
+                    hook()
+                except Exception:
+                    pass
             cap = getattr(h, "step_capture", None)        # Window Director's keep_late_steps
             if cap is not None:
                 take = getattr(h, "step_capture_fn", None)  # Window Director: just its window, straight to RAM
@@ -843,15 +908,28 @@ def _hybrid(executor, guider, sigmas, extra_args, callback, noise, latent_image,
         try:
             return run_directed(director, api, state)
         finally:
-            h.capstone = None
+            h.capstone, h.step_hook = None, None
             h.only_window, h.window_subset, h.mask_conds = None, None, None
 
     if saved is None and h.crash_protection:
         _clear_progress()                       # another run's windows must never be mixed into this one's
+    n_win = len(windows)
+    clock, t_start = _Clock(), time.monotonic()
+    blend_steps = (steps - k) * n_win if k < steps else 0
+
+    def window_done(wi, t_win, n_before):
+        """The console line after each window: how long it took, and about how long the rest will take."""
+        took = time.monotonic() - t_win
+        clock.add(took, counter["n"] - n_before)
+        left = sum(k + ((steps - k) if handoff and j < n_win - 1 else 0) for j in range(wi + 1, n_win))
+        logging.info(f"[{WHO}] hybrid: window {wi + 1} of {n_win} done in {_secs(took)}"
+                     + _eta(clock.per_step(), left, blend_steps, n_win - wi - 1))
+
     try:
         for wi, idxs in enumerate(windows):
             if wi < start:
                 continue
+            t_win, n_before = time.monotonic(), counter["n"]
             h.capstone, slot, note = None, None, ""
             if wi > 0:
                 if h.detail_swap and key_src is not None and idxs[0] in done[0]:
@@ -862,7 +940,7 @@ def _hybrid(executor, guider, sigmas, extra_args, callback, noise, latent_image,
                     h.capstone = cap_src
                     note += f", capstone on the back from step {h.capstone_step + 1}"
             n_pin = sum(1 for i in idxs if i in done[0])
-            logging.info(f"[{WHO}] hybrid: window {wi + 1} steps 1-{k}"
+            logging.info(f"[{WHO}] hybrid: window {wi + 1} of {n_win}, steps 1-{k}"
                          + (f", {n_pin} overlap latents pinned to the windows before"
                             + (" (finished frames)" if handoff else "") if n_pin else "") + note)
             out, x0 = run_win(0, k, wi, st, slot, key_src)
@@ -885,6 +963,7 @@ def _hybrid(executor, guider, sigmas, extra_args, callback, noise, latent_image,
                 del out, fin, snap
                 _free_vram()
                 checkpoint(wi + 1)
+                window_done(wi, t_win, n_before)
                 continue
             if wi == 0:
                 if k < steps and need_key:
@@ -906,11 +985,14 @@ def _hybrid(executor, guider, sigmas, extra_args, callback, noise, latent_image,
             del out, x0
             _free_vram()
             checkpoint(wi + 1)
+            window_done(wi, t_win, n_before)
         h.capstone = None
         if k >= steps:
             result = pack(st).to(work_dev) / max(1.0 - float(sigmas[-1]), 1e-8)
         else:
-            logging.info(f"[{WHO}] hybrid: steps {k + 1}-{steps} blended over all {len(windows)} windows")
+            per = clock.per_step()
+            logging.info(f"[{WHO}] hybrid: steps {k + 1}-{steps} blended over all {n_win} windows"
+                         + (f" (about {_secs(per * blend_steps)})" if per is not None else ""))
             # the blend gets ComfyUI's own latent and mask (the same values as our copies, so no second copy on the
             # GPU), and the starting noise is made in place
             li_p = latent_image
@@ -932,6 +1014,7 @@ def _hybrid(executor, guider, sigmas, extra_args, callback, noise, latent_image,
         if h.crash_protection:
             _clear_progress()
             logging.info(f"[{WHO}] crash protection: run finished, saved progress removed")
+        logging.info(f"[{WHO}] hybrid: done in {_secs(time.monotonic() - t_start)}")
         return result
     finally:
         h.capstone = None
@@ -1178,6 +1261,7 @@ class H3ClownHybridWindows:
             raise RuntimeError(f"{WHO} needs a newer ComfyUI with MiniMax H3 context windows (PR #17425). Update ComfyUI.")
         length = _video_latent_t(context_length)
         overlap = min(_video_latent_t(context_overlap), length - 5)
+        _check_window_frames(context_length, context_overlap, length, overlap)
         detail = None
         if detail_latent is not None and isinstance(detail_latent, dict) and detail_latent.get("samples") is not None:
             s = detail_latent["samples"]

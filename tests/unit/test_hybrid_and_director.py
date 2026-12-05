@@ -259,6 +259,42 @@ def _hybrid_run(seed=5, handoff=False, crop=False, crash_on=None, calls=None, pr
                       model, shapes, False, [2], lambda t: [t], lambda parts: parts[0], windows)
 
 
+@pytest.mark.parametrize("s, text", [(0, "0 s"), (41.4, "41 s"), (200, "3 min 20 s"), (3900, "1 h 05 min")])
+def test_secs(s, text):
+    assert hw._secs(s) == text
+
+
+def test_eta():
+    """F6: about how long the rest of a Hybrid Windows run takes. The blend runs every window at each step."""
+    c = hw._Clock()
+    assert c.per_step() is None and hw._eta(None, 8, 4, 2) == ""
+    c.add(60, 6)                                    # window 1: warming up
+    assert c.per_step() == 10
+    c.add(20, 4)
+    c.add(30, 6)
+    assert c.per_step() == 5                        # window 1 left out
+    assert hw._eta(5, 8, 12, 2) == " - about 1 min 40 s left (2 more windows, then the blend)"
+    assert hw._eta(5, 4, 0, 1) == " - about 20 s left (1 more window)"
+    assert hw._eta(5, 0, 12, 0) == " - about 1 min 00 s left for the blend"
+    assert hw._eta(5, 0, 0, 0) == ""
+
+
+@pytest.mark.parametrize("handoff", [False, True])
+def test_hybrid_logs_each_window_and_what_is_left(out_dirs, caplog, monkeypatch, handoff):
+    """F6: a console line after each window, with the time it took and about how long the rest takes."""
+    ticks = iter(range(0, 10000, 10))               # every clock reading is 10 s later
+    monkeypatch.setattr(hw.time, "monotonic", lambda: float(next(ticks)))
+    _hybrid_run(handoff=handoff)
+    lines = [r.getMessage() for r in caplog.records if " done in " in r.getMessage() or "blended over" in r.getMessage()]
+    assert [ln.split(" done in")[0] for ln in lines if "window" in ln and "done in" in ln] == [
+        f"[Geiru Hybrid Windows] hybrid: window {i} of 3" for i in (1, 2, 3)]
+    assert "(2 more windows, then the blend)" in lines[0]
+    assert "(1 more window, then the blend)" in lines[1]
+    assert lines[2].endswith("left for the blend")
+    assert "blended over all 3 windows (about " in lines[3]
+    assert lines[-1].startswith("[Geiru Hybrid Windows] hybrid: done in ")
+
+
 @pytest.mark.parametrize("handoff, crop", [(False, False), (True, False), (False, True), (True, True)])
 def test_crashed_run_picks_up_where_it_stopped(out_dirs, handoff, crop):
     whole = _hybrid_run(handoff=handoff, crop=crop)
@@ -310,6 +346,24 @@ def test_with_room_retries_once_on_oom(monkeypatch):
     assert hw._with_room(fn) == "ok" and len(tries) == 2
     with pytest.raises(KeyError):
         hw._with_room(lambda: {}["x"])
+
+
+@pytest.mark.parametrize("length, overlap, expect", [
+    (124, 39, []),
+    (120, 39, ["context_length 120 isn't 17n + 5 (5, 22, 39, 56 ...), so 107 is used. Set it to 107 or 124."]),
+    (124, 40, ["context_overlap 40 isn't 17n + 5 (5, 22, 39, 56 ...), so 39 is used. Set it to 39 or 56."]),
+    (124, 124, ["context_overlap 124 leaves no new frames in a 124-frame window, so 107 is used. Make it smaller "
+                "than context_length."]),
+])
+def test_window_sizes_that_arent_17n_plus_5(caplog, length, overlap, expect):
+    """F7: said before the render, with the size that's used instead."""
+    SERVER.sent.clear()
+    lt = hw._video_latent_t(length)
+    hw._check_window_frames(length, overlap, lt, min(hw._video_latent_t(overlap), lt - 5))
+    assert [p["text"] for e, p in SERVER.sent if e == "geiru_context_suite.warning"] == expect
+    assert [r.levelname for r in caplog.records if r.getMessage().startswith("[Geiru Hybrid Windows]")] == \
+        ["WARNING"] * len(expect)
+    assert [hw._frames_of_t(hw._video_latent_t(f)) for f in (5, 22, 39, 124, 141)] == [5, 22, 39, 124, 141]
 
 
 def test_hybrid_windows_inputs():
@@ -373,9 +427,18 @@ def test_thumbs_and_status(out_dirs):
     meta = {"total": 4, "approved": 2, "pending": 3, "sig": {"shapes": [[1, 24, 72, 4, 6]]}}
     st = wd._status(meta, "take1", "hi")
     assert st == {"run": "take1", "total": 4, "approved": 2, "pending": 3, "all_made": False, "blended": False,
-                  "joined": False, "msg": "hi", "thumbs": wd._thumbs(d), "aspect": 1.5}
+                  "joined": False, "msg": "hi", "thumbs": wd._thumbs(d), "aspect": 1.5, "per_window": None,
+                  "versions": {}}
     assert wd._status({"total": 2, "approved": 2}, "take1")["all_made"] is True
     assert wd._status(None, "new")["total"] == 0
+
+
+def test_per_window_seconds():
+    """F6: about how long a window takes, for the strip. Window 1 also runs on to the last step: left out once
+    there are others."""
+    assert wd._per_window({}) is None
+    assert wd._per_window({"seconds": {"1": 90.0}}) == 90.0
+    assert wd._per_window({"seconds": {"1": 90.0, "2": 40.0, "3": 44.0}}) == 42.0
 
 
 def test_save_thumb_never_raises(tmp_path):
@@ -442,6 +505,102 @@ def test_reset_route_refuses_other_sites(out_dirs, headers):
     assert status == 403 and os.path.isdir(d)
 
 
+def _branch(body, headers=SAME_ORIGIN):
+    return call(route("POST", "/geiru_window_director/branch"), FakeRequest("POST", headers=headers, body=body))
+
+
+def test_branch_copies_the_take_and_the_copy_goes_its_own_way(out_dirs):
+    """F1: Branch copies a take to a new run name. The two then change separately."""
+    d = wd._run_dir("take1")
+    for _ in range(3):
+        _direct("approve")
+    files = sorted(os.listdir(d))
+    status, body = _branch({"run": "take1", "to": "take1 b"})
+    assert status == 200 and body["run"] == "take1_b" and body["total"] == 3 and body["pending"] == 3
+    assert "copied from 'take1'" in body["msg"] and body["thumbs"].keys() == {"1", "2", "3"}
+    b = wd._run_dir("take1_b", make=False)
+    assert sorted(os.listdir(b)) == files
+    for f in files:
+        if f != "run.json":
+            with open(os.path.join(d, f), "rb") as x, open(os.path.join(b, f), "rb") as y:
+                assert x.read() == y.read()
+            assert os.path.samefile(os.path.join(d, f), os.path.join(b, f))    # hard-linked: no extra space
+    assert wd._read_meta(b)["branched_from"] == "take1"
+    assert "branched_from" not in wd._read_meta(d)
+    assert not [f for f in os.listdir(wd._base_dir()) if f.startswith(".")]
+
+    # a rewind in the copy leaves the original take as it was
+    before = {f: open(os.path.join(d, f), "rb").read() for f in files}
+    wd.run_directed({"run_name": "take1_b", "action": "rewind", "window": 2, "new_seed": True}, *_take())
+    assert _windows(b) == ["window_001.pt", "window_002.pt"]
+    assert {f: open(os.path.join(d, f), "rb").read() for f in files} == before
+    assert not os.path.samefile(os.path.join(d, "window_002.pt"), os.path.join(b, "window_002.pt"))
+
+
+def test_branch_copies_where_the_disk_cant_link(out_dirs, monkeypatch):
+    def no_links(src, dst):
+        raise OSError("hard links not supported")
+    monkeypatch.setattr(wd.os, "link", no_links)
+    d = wd._run_dir("take1")
+    _direct("approve")
+    assert wd._branch("take1", "copy") == ("copy", False)
+    b = wd._run_dir("copy", make=False)
+    assert sorted(os.listdir(b)) == sorted(os.listdir(d))
+    assert not os.path.samefile(os.path.join(d, "window_001.pt"), os.path.join(b, "window_001.pt"))
+
+
+def test_branch_skips_a_save_in_progress(out_dirs):
+    d = wd._run_dir("take1")
+    _direct("approve")
+    for f in ("window_002.pt.tmp", "run.json.tmp", "window_002_thumb.tmp.png"):
+        open(os.path.join(d, f), "wb").close()
+    wd._branch("take1", "copy")
+    assert not [f for f in os.listdir(wd._run_dir("copy", make=False)) if "tmp" in f]
+
+
+@pytest.mark.parametrize("body, error", [
+    ({"run": "take1", "to": ""}, "give the copy a run name"),
+    ({"run": "take1"}, "give the copy a run name"),
+    (["not", "a", "dict"], "give the copy a run name"),
+    ({"run": "take1", "to": "take1"}, "new run name"),
+    ({"run": "nothing", "to": "x"}, "'nothing' has nothing saved"),
+    ({"run": "take1", "to": "taken"}, "'taken' already exists"),
+])
+def test_branch_refuses(out_dirs, body, error):
+    _direct("approve")
+    wd._write_meta(wd._run_dir("taken"), {"total": 1})
+    status, out = _branch(body)
+    assert status == 400 and error in out["error"]
+    assert sorted(os.listdir(wd._base_dir())) == ["take1", "taken"]
+
+
+def test_branch_into_an_empty_folder(out_dirs):
+    _direct("approve")
+    os.makedirs(wd._run_dir("empty"), exist_ok=True)
+    assert _branch({"run": "take1", "to": "empty"})[0] == 200
+    assert _windows(wd._run_dir("empty", make=False)) == ["window_001.pt"]
+
+
+def test_a_branch_cut_short_leaves_nothing(out_dirs, monkeypatch):
+    _direct("approve")
+
+    def full(src, dst):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(wd.os, "link", full)
+    monkeypatch.setattr(wd.shutil, "copy2", full)
+    status, out = _branch({"run": "take1", "to": "copy"})
+    assert status == 400 and "No space left" in out["error"]
+    assert sorted(os.listdir(wd._base_dir())) == ["take1"]
+
+
+@pytest.mark.parametrize("headers", [{"Host": "192.168.1.20:8188", "Origin": "http://evil.example"},
+                                     {"Host": "192.168.1.20:8188"}])
+def test_branch_refuses_other_sites(out_dirs, headers):
+    _direct("approve")
+    assert _branch({"run": "take1", "to": "copy"}, headers)[0] == 403
+    assert sorted(os.listdir(wd._base_dir())) == ["take1"]
+
+
 def test_director_node_needs_hybrid_windows():
     with pytest.raises(RuntimeError, match="plug the model from Geiru Hybrid Windows"):
         wd.GeiruWindowDirector().patch(make_patcher())
@@ -452,18 +611,23 @@ def test_director_node_needs_hybrid_windows():
     (m2,) = wd.GeiruWindowDirector().patch(m, "take2", 3, True, False, False, "bogus", "rewind")
     assert m2.model_options["geiru_window_director"] == {
         "run_name": "take2", "window": 3, "new_seed": True, "action": "rewind", "preview": wd.PREVIEWS[0],
-        "bypass_blend": False, "keep_late_steps": False}
+        "bypass_blend": False, "keep_late_steps": False, "versions_kept": 3}
     assert "geiru_window_director" not in m.model_options
     assert math.isnan(wd.GeiruWindowDirector.IS_CHANGED())
+    # F3: blend_when_done is for the buttons only (an optional input, so saved workflows keep their values)
+    assert wd.GeiruWindowDirector.INPUT_TYPES()["optional"]["blend_when_done"][1]["default"] is False
+    (m3,) = wd.GeiruWindowDirector().patch(m, "take2", blend_when_done=True)
+    assert "blend_when_done" not in m3.model_options["geiru_window_director"]
 
 
 # ---------------------------------------------------------------- Window Director: a take, end to end
 
-def _take(fail=False, marks=None):
-    """The pieces of a Hybrid Windows pass that run_directed uses: 9 video latents in 3 windows, switch_step at
-    the last step (no finishing pass). Each render fills its window with the next value from marks."""
-    shapes = [torch.Size([1, 24, 9, 2, 2])]
-    windows = [[0, 1, 2, 3, 4], [3, 4, 5, 6], [5, 6, 7, 8]]
+def _take(fail=False, marks=None, windows=None):
+    """The pieces of a Hybrid Windows pass that run_directed uses: 9 video latents in 3 windows (or the windows
+    given), switch_step at the last step (no finishing pass). Each render fills its window with the next value
+    from marks."""
+    windows = windows or [[0, 1, 2, 3, 4], [3, 4, 5, 6], [5, 6, 7, 8]]
+    shapes = [torch.Size([1, 24, max(max(w) for w in windows) + 1, 2, 2])]
     marks = marks if marks is not None else iter(range(1, 100))
 
     def run_win(a, b, wi, st, slot, key):
@@ -494,6 +658,27 @@ def _direct(action, fail=False, window=1):
 
 def _windows(d):
     return sorted(f for f in os.listdir(d) if f.endswith(".pt"))
+
+
+def test_director_shows_each_step_and_keeps_window_times(out_dirs):
+    """F6: each sampler step of a press goes to the strip, and each window's time is kept with the take."""
+    api, state = _take()
+    run_win = api["run_win"]
+
+    def stepping(a, b, wi, st, slot, key):
+        for _ in range(b - a):
+            api["h"].step_hook()
+        return run_win(a, b, wi, st, slot, key)
+    api["run_win"] = stepping
+    SERVER.sent.clear()
+    wd.run_directed({"run_name": "take1", "action": "approve", "window": 1}, api, state)
+    steps = [p for e, p in SERVER.sent if e == wd.PROGRESS_EVENT]
+    assert [(p["window"], p["of"], p["step"], p["steps"]) for p in steps] == [(1, 3, i, 4) for i in (1, 2, 3, 4)]
+    assert all(p["run"] == "take1" and p["elapsed"] >= 0 for p in steps)
+    assert api["h"].step_hook is None
+    meta = wd._read_meta(wd._run_dir("take1"))
+    assert list(meta["seconds"]) == ["1"] and meta["seconds"]["1"] >= 0
+    assert [p for e, p in SERVER.sent if e == wd.EVENT][-1]["per_window"] == meta["seconds"]["1"]
 
 
 def test_director_take_approve_rewind(out_dirs):
@@ -651,3 +836,262 @@ def test_blend_all_from_a_later_step(out_dirs, fmt):
     sk = float(api["sigmas"][3])                    # the blend's starting noise: st / sigma (the latent is all 0)
     assert torch.allclose(out[0, 0, :, 0, 0], torch.tensor([10.0] * 5 + [20.0] * 2 + [30.0] * 2) / sk)
     assert wd._read_meta(d)["blended"] is True
+
+
+# ---------------------------------------------------------------- Window Director: earlier versions (F2)
+
+WIDE = [[0, 1, 2, 3, 4], [3, 4, 5, 6, 7], [6, 7, 8, 9, 10]]     # window 2 has a frame of its own (5)
+
+
+def _press(action, value, window=1, keep=2, run="take1", fail=False, windows=None):
+    """One button press on a 3-window take; the window it makes is filled with `value`."""
+    api, state = _take(fail=fail, marks=iter([value] * 4), windows=windows)
+    return wd.run_directed({"run_name": run, "action": action, "window": window, "new_seed": True,
+                            "versions_kept": keep}, api, state)
+
+
+def _value(folder, t):
+    return float(wd._read_window(folder, t)["preview"][0].flatten()[0])
+
+
+def _version_value(folder, t, v):
+    w = torch.load(os.path.join(wd._versions_dir(folder, t), f"v{v}", f"window_{t:03d}.pt"), weights_only=True)
+    return float(w["preview"][0].flatten()[0])
+
+
+def _restore(t, v, run="take1", headers=SAME_ORIGIN):
+    return call(route("POST", "/geiru_window_director/restore"),
+                FakeRequest("POST", headers=headers, body={"run": run, "t": t, "v": v}))
+
+
+def test_rerolls_keep_the_newest_earlier_versions(out_dirs):
+    d = wd._run_dir("take1")
+    _press("approve", 1)
+    for value in (2, 3, 4):
+        _press("reroll", value)
+    assert _value(d, 1) == 4
+    assert [v for v, _ in wd._list_versions(d, 1)] == [2, 3]          # versions_kept 2: version 1 is gone
+    assert [_version_value(d, 1, v) for v in (2, 3)] == [2, 3]
+    assert sorted(os.listdir(os.path.join(wd._versions_dir(d, 1), "v3"))) == [
+        "info.json", "window_001.pt", "window_001_thumb.png", "window_001_thumb.webp"]
+    info = wd._list_versions(d, 1)[-1][1]
+    assert info["why"] == "re-roll" and info["settings"]["reroll"] == 2 and info["handoff"]
+    status = wd._status(wd._read_meta(d), "take1")
+    assert [(r["v"], r["why"], r["reroll"], r["keeps_later"]) for r in status["versions"]["1"]] == [
+        (3, "re-roll", 2, False), (2, "re-roll", 1, False)]
+
+
+def test_no_versions_kept_with_versions_kept_0(out_dirs):
+    d = wd._run_dir("take1")
+    _press("approve", 1, keep=0)
+    _press("reroll", 2, keep=0)
+    assert not os.path.exists(os.path.join(d, wd.VERSIONS))
+    assert wd._status(wd._read_meta(d), "take1")["versions"] == {}
+
+
+def test_a_cancelled_reroll_keeps_no_version(out_dirs):
+    d = wd._run_dir("take1")
+    _press("approve", 1)
+    with pytest.raises(_Cancelled):
+        _press("reroll", 2, fail=True)
+    assert wd._list_versions(d, 1) == [] and _value(d, 1) == 1
+
+
+def test_restore_a_reroll_and_undo_it(out_dirs):
+    d = wd._run_dir("take1")
+    _press("approve", 1)
+    _press("reroll", 2)
+    status, body = _restore(1, 1)
+    assert status == 200 and body["msg"] == "window 1: version 1 put back"
+    assert _value(d, 1) == 1 and body["pending"] == 1
+    assert [(r["v"], r["why"]) for r in body["versions"]["1"]] == [(2, "restore")]
+    assert SERVER.sent[-1] == (wd.EVENT, body)                         # other tabs on the take see it too
+    assert _restore(1, 2)[0] == 200 and _value(d, 1) == 2              # and back again
+    assert wd._read_meta(d)["window_settings"]["1"]["reroll"] == 1
+
+
+def test_restore_drops_the_windows_made_on_the_other_version(out_dirs):
+    d = wd._run_dir("take1")
+    _press("approve", 1)
+    _press("reroll", 2)                     # window 1, version 1 = the first try
+    _press("approve", 3)
+    _press("approve", 4)                    # windows 2 and 3 are made on the second try of window 1
+    status, body = _restore(1, 1)
+    assert status == 200 and "windows 2-3 were made on the other one and are dropped" in body["msg"]
+    assert _windows(d) == ["window_001.pt"] and (body["approved"], body["pending"]) == (0, 1)
+    assert _value(d, 1) == 1
+
+
+def test_restore_after_replace_keeps_the_later_windows(out_dirs):
+    """Replace keeps the frames a window hands to the next one, so its earlier version fits the later windows."""
+    d = wd._run_dir("take1")
+    for value in (1, 2, 3, 3):
+        _press("approve", value, windows=WIDE)            # the 4th press: every window made
+    _press("replace", 7, window=2, windows=WIDE)
+    meta = wd._read_meta(d)
+    rows = wd._status(meta, "take1")["versions"]["2"]
+    assert [(r["v"], r["why"], r["keeps_later"]) for r in rows] == [(1, "replace", True)]
+    status, body = _restore(2, 1)
+    assert status == 200 and "it hands window 3 the same frames, so it's kept" in body["msg"]
+    assert _windows(d) == ["window_001.pt", "window_002.pt", "window_003.pt"]
+    assert (body["approved"], body["pending"]) == (3, 0) and _value(d, 2) == 2
+
+
+def test_restore_of_a_blended_take_asks_for_the_blend_again(out_dirs):
+    d = wd._run_dir("take1")
+    for value in (1, 2, 3, 3):
+        _press("approve", value, windows=WIDE)
+    _press("replace", 7, window=2, windows=WIDE)
+    meta = wd._read_meta(d)
+    meta["blended"] = True
+    wd._write_meta(d, meta)
+    status, body = _restore(2, 1)
+    assert body["msg"].endswith("- Blend all again") and body["blended"] is False
+
+
+def test_rewind_drops_the_later_windows_versions(out_dirs):
+    d = wd._run_dir("take1")
+    _press("approve", 1)
+    _press("approve", 2)
+    _press("reroll", 3)                     # window 2 now has an earlier version
+    _press("rewind", 4, window=1)           # window 1 made again: window 2 and its versions go
+    assert _windows(d) == ["window_001.pt"]
+    assert sorted(os.listdir(os.path.join(d, wd.VERSIONS))) == ["window_001"]
+
+
+@pytest.mark.parametrize("body, error", [
+    ({"run": "take1", "t": 1}, "say which window"),
+    ({"run": "take1", "t": "x", "v": 1}, "say which window"),
+    ({"run": "take1", "t": 1, "v": 9}, "window 1 has no earlier version 9"),
+    ({"run": "take1", "t": 3, "v": 1}, "window 3 of 'take1' isn't made"),
+    ({"run": "nope", "t": 1, "v": 1}, "window 1 of 'nope' isn't made"),
+])
+def test_restore_refuses(out_dirs, body, error):
+    _press("approve", 1)
+    _press("reroll", 2)
+    status, out = call(route("POST", "/geiru_window_director/restore"),
+                       FakeRequest("POST", headers=SAME_ORIGIN, body=body))
+    assert status == 400 and error in out["error"]
+    assert _value(wd._run_dir("take1"), 1) == 2
+
+
+def test_restore_refuses_other_sites(out_dirs):
+    _press("approve", 1)
+    _press("reroll", 2)
+    assert _restore(1, 1, headers={"Host": "192.168.1.20:8188", "Origin": "http://evil.example"})[0] == 403
+    assert _value(wd._run_dir("take1"), 1) == 2
+
+
+def test_version_previews_are_served(out_dirs):
+    _press("approve", 1)
+    _press("reroll", 2)
+    get = route("GET", "/geiru_window_director/thumb")
+    assert call(get, FakeRequest("GET", query={"run": "take1", "t": "1", "ver": "1", "kind": "webp"}))[0] == 200
+    assert call(get, FakeRequest("GET", query={"run": "take1", "t": "1", "ver": "2"}))[0] == 404
+    assert call(get, FakeRequest("GET", query={"run": "take1", "t": "1", "ver": "../x"}))[0] == 400
+
+
+def test_branch_takes_the_versions_along(out_dirs):
+    _press("approve", 1)
+    _press("reroll", 2)
+    wd._branch("take1", "copy")
+    b = wd._run_dir("copy", make=False)
+    assert [v for v, _ in wd._list_versions(b, 1)] == [1]
+    assert _restore(1, 1, run="copy")[0] == 200 and _value(b, 1) == 1
+    assert _value(wd._run_dir("take1"), 1) == 2                       # the original take is as it was
+
+
+# ---------------------------------------------------------------- F4: the take manager
+
+def _takes():
+    status, body = call(route("GET", "/geiru_window_director/takes"), FakeRequest("GET"))
+    assert status == 200
+    return {t["run"]: t for t in body["takes"]}, body
+
+
+def _delete(run, headers=SAME_ORIGIN):
+    return call(route("POST", "/geiru_window_director/delete"), FakeRequest("POST", headers=headers, body={"run": run}))
+
+
+def _size(d):
+    return sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(d) for f in fs)
+
+
+def test_takes_lists_each_take_with_its_size_and_last_change(out_dirs):
+    """F4: every take, newest change first, with how far it got and its size on disk."""
+    assert _takes()[1] == {"takes": [], "size": 0}                    # no folder yet
+    d = wd._run_dir("take1")
+    for _ in range(2):
+        _direct("approve")
+    os.utime(d, (1, 1))
+    for r, _, fs in os.walk(d):
+        for f in fs:
+            os.utime(os.path.join(r, f), (1_700_000_000, 1_700_000_000))
+    e = wd._run_dir("empty")                                # a folder with nothing in it yet
+    os.makedirs(os.path.join(wd._base_dir(), ".take2.branch-00ff"))    # a copy still being made
+    with open(os.path.join(wd._base_dir(), "notes.txt"), "w") as f:
+        f.write("not a take")
+    takes, body = _takes()
+    assert list(takes) == ["empty", "take1"]                # newest change first
+    t = takes["take1"]
+    assert (t["total"], t["made"], t["approved"], t["blended"], t["branched_from"]) == (3, 2, 1, False, None)
+    assert t["size"] == t["frees"] == _size(d) > 0 and t["changed"] == 1_700_000_000
+    assert takes["empty"]["size"] == 0 and takes["empty"]["made"] == 0 and takes["empty"]["changed"] >= int(os.path.getmtime(e))
+    assert body["size"] == _size(d)
+
+
+def test_takes_count_files_shared_with_a_branch_once(out_dirs):
+    """F4: a branch shares its files with the take it came from: deleting either frees only what's its own."""
+    d = wd._run_dir("take1")
+    for _ in range(3):
+        _direct("approve")
+    assert _branch({"run": "take1", "to": "take1_b"})[0] == 200
+    b = wd._run_dir("take1_b", make=False)
+    wd.run_directed({"run_name": "take1_b", "action": "reroll", "window": 3, "new_seed": True}, *_take())
+    takes, body = _takes()
+    shared = sum(os.path.getsize(os.path.join(d, f)) for f in os.listdir(d)
+                 if os.path.isfile(os.path.join(b, f)) and os.path.samefile(os.path.join(d, f), os.path.join(b, f)))
+    assert shared > 0
+    assert takes["take1"]["size"] == _size(d) and takes["take1"]["frees"] == _size(d) - shared
+    assert takes["take1_b"]["branched_from"] == "take1" and takes["take1_b"]["frees"] == _size(b) - shared
+    assert body["size"] == _size(d) + _size(b) - shared
+
+
+def test_delete_a_take(out_dirs):
+    """F4: Delete removes the take's folder and says what it gave back; the other takes stay."""
+    for _ in range(2):
+        _direct("approve")
+    d = wd._run_dir("take1", make=False)
+    wd._write_meta(wd._run_dir("take2"), {"total": 4, "approved": 4, "blended": True})
+    size = _size(d)
+    status, body = _delete("take1")
+    assert status == 200 and body["deleted"] == "take1" and body["freed"] == size
+    assert [t["run"] for t in body["takes"]] == ["take2"] and body["takes"][0]["blended"]
+    assert not os.path.exists(d) and os.listdir(wd._base_dir()) == ["take2"]     # nothing left behind
+
+
+@pytest.mark.parametrize("body,error", [
+    ({"run": "take9"}, "there's no take 'take9'"),
+    ({"run": "../take1"}, "there's no take '../take1'"),
+    ({"run": ".take1.branch-00ff"}, "there's no take"),
+    ({"run": ""}, "say which take"),
+    ({}, "say which take"),
+    (["take1"], "say which take"),
+])
+def test_delete_refuses(out_dirs, body, error):
+    wd._write_meta(wd._run_dir("take1"), {"total": 2})
+    os.makedirs(os.path.join(wd._base_dir(), ".take1.branch-00ff"))
+    status, out = call(route("POST", "/geiru_window_director/delete"),
+                       FakeRequest("POST", headers=SAME_ORIGIN, body=body))
+    assert status == 400 and error in out["error"]
+    assert os.path.isdir(wd._run_dir("take1", make=False))
+
+
+@pytest.mark.parametrize("headers", [
+    {"Host": "192.168.1.20:8188", "Origin": "http://evil.example"},
+    {"Host": "192.168.1.20:8188"},
+])
+def test_delete_refuses_other_sites(out_dirs, headers):
+    wd._write_meta(wd._run_dir("take1"), {"total": 2})
+    assert _delete("take1", headers)[0] == 403
+    assert os.path.isdir(wd._run_dir("take1", make=False))

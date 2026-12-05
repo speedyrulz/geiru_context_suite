@@ -76,6 +76,8 @@ Copies the previous shot's real latents into the start of this shot and masks th
 
 **Clip length:** use multiples of 3: **141**, **192**, **243**, **294** or **345** frames. Other lengths put the held audio off H3's audio grid and the sound builds up down the chain.
 
+**Checked before the render:** Context and Anchoring warn (in the console and as a pop-up) when the held audio would start off the grid, and when a Geiru Context Trim in the same workflow has an `overlap_frames` or `drop_last` that won't join the clips cleanly.
+
 **Joining:** with 39 / `drop_last` 17, the new shot's frames 0-21 are exact copies of the previous shot's 153-174. Either cut the last 39 frames off every clip except the last, or cut the last 17 off each clip and the first 22 off the next. [Seamless Video Combiner](https://github.com/roycho87/workflows/blob/main/workflows/seamless_video_combiner/clussy_origin_story.json) does it for you, sound included.
 
 ## Geiru Keystone
@@ -117,11 +119,13 @@ Built on **kijai**'s H3 context windows and works like **JalenBrunson**'s [Comfy
 
 GPU memory stays about the size of one window however long the video is: the full-length copies wait in system RAM, each window's own steps run on just that window, and they're freed before the blended steps.
 
+The console says how long each window took and about how long the rest will take, the blend included.
+
 Meant for fast-motion scenes that need to be seamless. Use at least two blend steps with `finished_handoff` on (e.g. `switch_step` 6 of 8). For one prompt per window, join one prompt node per window with **Conditioning Combine** into the guider and turn on `split_conds_to_windows`.
 
 | Setting | Meaning |
 |---|---|
-| `context_length` / `context_overlap` | Window size and overlap in frames (17n + 5). |
+| `context_length` / `context_overlap` | Window size and overlap in frames (17n + 5). Other values are rounded down, with a warning before the render. |
 | `switch_step` | Steps each window renders on its own before the blended finish. |
 | `fuse_method` | How the blended steps average the windows (pyramid). |
 | `freenoise` | Reuses window 1's noise for every window: more consistent, motion can repeat. |
@@ -156,13 +160,17 @@ model → Geiru Hybrid Windows → Geiru Window Director → guider / sampler �
 | **Run/Re-roll** | Makes the current window again. |
 | **Rewind to selected** | Goes back to the window you clicked and makes it again. Later windows are dropped. |
 | **Replace selected** | Once every window is made: makes only the window you clicked again, between its neighbours. Its start and the frames it hands to the next window are kept, so write the new middle to arrive there. Not window 1. |
-| **Direct** | Approves on a loop until every window is made. |
+| **Direct** | Approves on a loop until every window is made, then presses Blend all if `blend_when_done` is on. |
 | **Blend all** | Runs the blended last steps over the whole video (**Join all** with `bypass_blend` on). |
+| **Branch** | Copies this take to a new run name and carries on in the copy. Rewind or Replace there to try another way; the original take stays as it is. The copy shares the window files on disk until a window is made again. |
+| **Takes** | Lists every saved take with how far it got, its size on disk and its last change. Click one to switch this node to it; **Delete** removes an old one (it asks first, and says how much it frees: a branch shares files with the take it came from until a window is made again). |
 | **Reset** | Clears this run's saved windows. |
 
-The strip shows one square per window (green = approved, yellow = ready, blue = rendering). Hover over a square to play a rough preview of that window.
+The strip shows one square per window (green = approved, yellow = ready, blue = rendering). Hover over a square to play a rough preview of that window. The line above it shows the step being rendered and, once a window is made, about how long the others will take.
 
 ![Window Director's strip: window 2 playing on hover](media/window_director_previews.png)
+
+**Earlier versions.** When a window is made again (Re-roll, Rewind, Replace), the one it replaces is kept as an earlier version, up to `versions_kept` of them per window. Click a window in the strip to see its earlier versions under the strip; hover over one to play it, click it to put it back. The window there now becomes an earlier version in turn, so this can be undone, and nothing is rendered. A version set aside by Replace hands the next window the same frames, so the windows after it are kept; any other was followed by windows made on something else, so they're dropped, as after a Rewind. Branch takes the earlier versions along.
 
 | Setting | Meaning |
 |---|---|
@@ -171,6 +179,8 @@ The strip shows one square per window (green = approved, yellow = ready, blue = 
 | 🎈 `keep_late_steps` | Saves each window's later steps, so you can raise `switch_step` and Blend all from there without remaking windows. |
 | `bypass_blend` | Join the windows as approved, no blend. Use with `finished_handoff` on. |
 | `preview` | **this window** or **all windows so far**, for the live preview. |
+| `blend_when_done` | On: Direct also presses Blend all (or Join all) once every window is made, for a take that runs to the end on its own. |
+| `versions_kept` | How many earlier versions of each window to keep (default 3, 0 = none). Each one is a window's worth of disk. |
 
 You can change a window's prompt and the protection settings between windows. Changing a 🎈 setting stops the run: set it back or press Reset.
 
