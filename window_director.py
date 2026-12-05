@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import shutil
+import time
 
 import torch
 
@@ -24,6 +25,7 @@ DIR = "geiru_window_director"          # in ComfyUI's output folder
 ACTIONS = ["reroll", "approve", "rewind", "blend", "replace"]
 PREVIEWS = ["this window", "all windows so far"]
 EVENT = "geiru_window_director.status"
+PROGRESS_EVENT = "geiru_window_director.progress"   # each sampler step of a press, for the strip
 
 
 # ---------------------------------------------------------------- run folder
@@ -298,6 +300,14 @@ def _aspect(meta):
         return None
 
 
+def _per_window(meta):
+    """About how many seconds a window takes, from the windows made so far (window 1 left out once there are
+    others: it also runs to the last step for the keystone, and pays for warming up). None before any."""
+    secs = meta.get("seconds") or {}
+    vals = [float(v) for t, v in secs.items() if t != "1"] or [float(v) for v in secs.values()]
+    return round(sum(vals) / len(vals), 1) if vals else None
+
+
 def _status(meta, name, msg=""):
     meta = meta or {}
     total = int(meta.get("total", 0) or 0)
@@ -307,13 +317,14 @@ def _status(meta, name, msg=""):
     return {"run": _safe_name(name), "total": total, "approved": approved, "pending": pending,
             "all_made": bool(total) and made >= total, "blended": bool(meta.get("blended", False)),
             "joined": bool(meta.get("joined", False)), "msg": msg,
-            "thumbs": _thumbs(_run_dir(name, make=False)), "aspect": _aspect(meta)}
+            "thumbs": _thumbs(_run_dir(name, make=False)), "aspect": _aspect(meta),
+            "per_window": _per_window(meta)}
 
 
-def _send(status):
+def _send(status, event=EVENT):
     try:
         from server import PromptServer
-        PromptServer.instance.send_sync(EVENT, status)
+        PromptServer.instance.send_sync(event, status)
     except Exception:
         pass
 
@@ -374,6 +385,17 @@ def run_directed(d, api, state):
     preview = [p.clone() for p in clean_parts]
     keys = {"key": None, "cap": None, "pass": 0}
 
+    def stepper(t, total):
+        """Hybrid Windows calls this after each sampler step of this press: the strip shows window t (0: the
+        blend), step i of total."""
+        t0, seen = time.monotonic(), [0]
+
+        def hook():
+            seen[0] += 1
+            _send({"run": _safe_name(name), "window": t, "of": n, "step": min(seen[0], total), "steps": total,
+                   "elapsed": round(time.monotonic() - t0, 1)}, PROGRESS_EVENT)
+        return hook
+
     def load_upto(t):
         """Put windows 1..t back, from their saves."""
         for j in range(1, t + 1):
@@ -402,6 +424,9 @@ def run_directed(d, api, state):
     def render(wi, reroll, merge=None):
         t = wi + 1
         idxs = windows[wi]
+        t0 = time.monotonic()
+        finishes = k_take < steps and (handoff_on or wi == 0)       # runs on to the last step on its own too
+        h.step_hook = stepper(t, k_take + ((steps - k_take) if finishes else 0))
         new = [[i for i in per_window[wi][mi] if i not in done[mi]] for mi in range(len(shapes))]
         if reroll > 0:
             # a re-roll: fresh starting noise for the latents this window makes
@@ -529,6 +554,8 @@ def run_directed(d, api, state):
             save = full
         _write_window(folder, t, save)
         _save_thumb(folder, t, preview[0][ix(dims[0], per_window[wi][0])])     # the little preview in the strip
+        h.step_hook = None
+        meta.setdefault("seconds", {})[str(t)] = round(time.monotonic() - t0, 1)
         del out, x0, fin, shown, capture
         api["free_vram"]()
 
@@ -617,8 +644,12 @@ def run_directed(d, api, state):
             for lst in (st, pins, clean_parts, base_parts, preview):
                 lst.clear()
             api["free_vram"]()
-            result = api["executor"](api["guider"], sigmas[k:], api["pass_args"](extra_args, keys["pass"] + 1),
-                                     api["progress"](), noise_w, li_p, m_p, api["disable_pbar"])
+            h.step_hook = stepper(0, steps - k)
+            try:
+                result = api["executor"](api["guider"], sigmas[k:], api["pass_args"](extra_args, keys["pass"] + 1),
+                                         api["progress"](), noise_w, li_p, m_p, api["disable_pbar"])
+            finally:
+                h.step_hook = None
         meta.update(approved=n, pending=0, blended=True, joined=False)
         _write_meta(folder, meta)
         _send(_status(meta, name, "blended"))

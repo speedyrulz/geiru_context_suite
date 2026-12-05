@@ -117,6 +117,8 @@ Built on **kijai**'s H3 context windows and works like **JalenBrunson**'s [Comfy
 
 GPU memory stays about the size of one window however long the video is: the full-length copies wait in system RAM, each window's own steps run on just that window, and they're freed before the blended steps.
 
+The console says how long each window took and about how long the rest will take, the blend included.
+
 Meant for fast-motion scenes that need to be seamless. Use at least two blend steps with `finished_handoff` on (e.g. `switch_step` 6 of 8). For one prompt per window, join one prompt node per window with **Conditioning Combine** into the guider and turn on `split_conds_to_windows`.
 
 | Setting | Meaning |
@@ -161,7 +163,7 @@ model → Geiru Hybrid Windows → Geiru Window Director → guider / sampler �
 | **Branch** | Copies this take to a new run name and carries on in the copy. Rewind or Replace there to try another way; the original take stays as it is. The copy shares the window files on disk until a window is made again. |
 | **Reset** | Clears this run's saved windows. |
 
-The strip shows one square per window (green = approved, yellow = ready, blue = rendering). Hover over a square to play a rough preview of that window.
+The strip shows one square per window (green = approved, yellow = ready, blue = rendering). Hover over a square to play a rough preview of that window. The line above it shows the step being rendered and, once a window is made, about how long the others will take.
 
 ![Window Director's strip: window 2 playing on hover](media/window_director_previews.png)
 

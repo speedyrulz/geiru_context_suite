@@ -259,6 +259,42 @@ def _hybrid_run(seed=5, handoff=False, crop=False, crash_on=None, calls=None, pr
                       model, shapes, False, [2], lambda t: [t], lambda parts: parts[0], windows)
 
 
+@pytest.mark.parametrize("s, text", [(0, "0 s"), (41.4, "41 s"), (200, "3 min 20 s"), (3900, "1 h 05 min")])
+def test_secs(s, text):
+    assert hw._secs(s) == text
+
+
+def test_eta():
+    """F6: about how long the rest of a Hybrid Windows run takes. The blend runs every window at each step."""
+    c = hw._Clock()
+    assert c.per_step() is None and hw._eta(None, 8, 4, 2) == ""
+    c.add(60, 6)                                    # window 1: warming up
+    assert c.per_step() == 10
+    c.add(20, 4)
+    c.add(30, 6)
+    assert c.per_step() == 5                        # window 1 left out
+    assert hw._eta(5, 8, 12, 2) == " - about 1 min 40 s left (2 more windows, then the blend)"
+    assert hw._eta(5, 4, 0, 1) == " - about 20 s left (1 more window)"
+    assert hw._eta(5, 0, 12, 0) == " - about 1 min 00 s left for the blend"
+    assert hw._eta(5, 0, 0, 0) == ""
+
+
+@pytest.mark.parametrize("handoff", [False, True])
+def test_hybrid_logs_each_window_and_what_is_left(out_dirs, caplog, monkeypatch, handoff):
+    """F6: a console line after each window, with the time it took and about how long the rest takes."""
+    ticks = iter(range(0, 10000, 10))               # every clock reading is 10 s later
+    monkeypatch.setattr(hw.time, "monotonic", lambda: float(next(ticks)))
+    _hybrid_run(handoff=handoff)
+    lines = [r.getMessage() for r in caplog.records if " done in " in r.getMessage() or "blended over" in r.getMessage()]
+    assert [ln.split(" done in")[0] for ln in lines if "window" in ln and "done in" in ln] == [
+        f"[Geiru Hybrid Windows] hybrid: window {i} of 3" for i in (1, 2, 3)]
+    assert "(2 more windows, then the blend)" in lines[0]
+    assert "(1 more window, then the blend)" in lines[1]
+    assert lines[2].endswith("left for the blend")
+    assert "blended over all 3 windows (about " in lines[3]
+    assert lines[-1].startswith("[Geiru Hybrid Windows] hybrid: done in ")
+
+
 @pytest.mark.parametrize("handoff, crop", [(False, False), (True, False), (False, True), (True, True)])
 def test_crashed_run_picks_up_where_it_stopped(out_dirs, handoff, crop):
     whole = _hybrid_run(handoff=handoff, crop=crop)
@@ -373,9 +409,17 @@ def test_thumbs_and_status(out_dirs):
     meta = {"total": 4, "approved": 2, "pending": 3, "sig": {"shapes": [[1, 24, 72, 4, 6]]}}
     st = wd._status(meta, "take1", "hi")
     assert st == {"run": "take1", "total": 4, "approved": 2, "pending": 3, "all_made": False, "blended": False,
-                  "joined": False, "msg": "hi", "thumbs": wd._thumbs(d), "aspect": 1.5}
+                  "joined": False, "msg": "hi", "thumbs": wd._thumbs(d), "aspect": 1.5, "per_window": None}
     assert wd._status({"total": 2, "approved": 2}, "take1")["all_made"] is True
     assert wd._status(None, "new")["total"] == 0
+
+
+def test_per_window_seconds():
+    """F6: about how long a window takes, for the strip. Window 1 also runs on to the last step: left out once
+    there are others."""
+    assert wd._per_window({}) is None
+    assert wd._per_window({"seconds": {"1": 90.0}}) == 90.0
+    assert wd._per_window({"seconds": {"1": 90.0, "2": 40.0, "3": 44.0}}) == 42.0
 
 
 def test_save_thumb_never_raises(tmp_path):
@@ -594,6 +638,27 @@ def _direct(action, fail=False, window=1):
 
 def _windows(d):
     return sorted(f for f in os.listdir(d) if f.endswith(".pt"))
+
+
+def test_director_shows_each_step_and_keeps_window_times(out_dirs):
+    """F6: each sampler step of a press goes to the strip, and each window's time is kept with the take."""
+    api, state = _take()
+    run_win = api["run_win"]
+
+    def stepping(a, b, wi, st, slot, key):
+        for _ in range(b - a):
+            api["h"].step_hook()
+        return run_win(a, b, wi, st, slot, key)
+    api["run_win"] = stepping
+    SERVER.sent.clear()
+    wd.run_directed({"run_name": "take1", "action": "approve", "window": 1}, api, state)
+    steps = [p for e, p in SERVER.sent if e == wd.PROGRESS_EVENT]
+    assert [(p["window"], p["of"], p["step"], p["steps"]) for p in steps] == [(1, 3, i, 4) for i in (1, 2, 3, 4)]
+    assert all(p["run"] == "take1" and p["elapsed"] >= 0 for p in steps)
+    assert api["h"].step_hook is None
+    meta = wd._read_meta(wd._run_dir("take1"))
+    assert list(meta["seconds"]) == ["1"] and meta["seconds"]["1"] >= 0
+    assert [p for e, p in SERVER.sent if e == wd.EVENT][-1]["per_window"] == meta["seconds"]["1"]
 
 
 def test_director_take_approve_rewind(out_dirs):

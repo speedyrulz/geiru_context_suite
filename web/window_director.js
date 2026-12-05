@@ -6,6 +6,7 @@ import { isRun, queueRun } from "./geiru_queue.js";
 
 const NODE = "GeiruWindowDirector";
 const EVENT = "geiru_window_director.status";
+const PROGRESS = "geiru_window_director.progress";   // each sampler step of a press
 const DIRECT_TIP = "Approve on a loop until every window is made, or until Stop.";
 const DIRECT_BLEND_TIP = "Approve on a loop until every window is made, then Blend all (blend_when_done), or until Stop.";
 
@@ -138,6 +139,40 @@ function movePop(e) {
   pop.style.top = `${y}px`;
 }
 
+// a duration for the strip: 41 s, 3 min 20 s, 1 h 05 min
+function secs(s) {
+  s = Math.max(0, Math.round(s));
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")} s`;
+  return `${Math.floor(s / 3600)} h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")} min`;
+}
+
+// the line under the buttons: where the take is, what's rendering (window and step), about how long the rest takes
+function statusLine(node) {
+  const g = node._gwd;
+  const s = g.status || {};
+  const total = s.total | 0, approved = s.approved | 0, pending = s.pending | 0;
+  const made = Math.max(approved, pending);
+  let txt;
+  if (!total) txt = "Nothing made yet.";
+  else if (s.blended) txt = s.joined ? `All ${total} windows joined.` : `All ${total} windows blended.`;
+  else txt = `Window ${pending || Math.min(approved + 1, total)} of ${total} · ` +
+             (approved ? `windows 1–${approved} approved` : "none approved yet");
+  if (g.directing === "blend") txt += ` · ${W(node, "bypass_blend")?.value ? "Joining" : "Blending"}`;
+  else if (g.directing) txt += blendWhenDone(node) ? " · Directing, then Blend all" : " · Directing";
+  const p = g.awaiting ? g.progress : null;
+  if (p && p.steps) {
+    txt += ` · ${p.window ? `window ${p.window}` : "blend"}: step ${p.step} of ${p.steps}, ${secs(p.elapsed || 0)}`;
+  } else if (s.msg && !s.blended) {
+    txt += ` · ${s.msg}`;
+  }
+  const left = total - made;
+  if (s.per_window > 0 && left > 0 && !s.blended) {
+    txt += ` · about ${secs(s.per_window)} a window, ${secs(s.per_window * left)} for the other ${left}`;
+  }
+  return txt;
+}
+
 function paint(node) {
   const g = node._gwd;
   if (!g) return;
@@ -186,15 +221,7 @@ function paint(node) {
       g.strip.appendChild(sq);
     }
   }
-  let txt;
-  if (!total) txt = "Nothing made yet.";
-  else if (s.blended) txt = s.joined ? `All ${total} windows joined.` : `All ${total} windows blended.`;
-  else txt = `Window ${pending || Math.min(approved + 1, total)} of ${total} · ` +
-             (approved ? `windows 1–${approved} approved` : "none approved yet");
-  if (g.directing === "blend") txt += ` · ${W(node, "bypass_blend")?.value ? "Joining" : "Blending"}`;
-  else if (g.directing) txt += blendWhenDone(node) ? " · Directing, then Blend all" : " · Directing";
-  if (s.msg && !s.blended) txt += ` · ${s.msg}`;
-  g.meta.textContent = txt;
+  g.meta.textContent = statusLine(node);
   const busy = !!g.awaiting;
   g.approve.disabled = busy || (total && made >= total && approved >= total);
   g.reroll.disabled = busy;
@@ -276,6 +303,7 @@ async function press(node, action) {
     g.rendering = 0;
   }
   g.awaiting = true;
+  g.progress = null;
   g.promptId = undefined;               // not known yet: its finishing is checked once it is
   const run = (g.run = (g.run | 0) + 1);
   live = node;
@@ -346,6 +374,16 @@ api.addEventListener(EVENT, (e) => {
     if (n.comfyClass === NODE && n._gwd && safe(runName(n)) === s.run) {
       n._gwd.status = s;
       paint(n);
+    }
+  }
+});
+// a step of the press that's rendering: only the status line changes (the strip stays, so a hover keeps playing)
+api.addEventListener(PROGRESS, (e) => {
+  const p = e.detail || {};
+  for (const n of app.graph?._nodes || app.graph?.nodes || []) {
+    if (n.comfyClass === NODE && n._gwd?.awaiting && safe(runName(n)) === p.run) {
+      n._gwd.progress = p;
+      n._gwd.meta.textContent = statusLine(n);
     }
   }
 });

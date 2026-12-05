@@ -136,6 +136,34 @@ test("F3: a blend that fails ends the directed take", async () => {
   assert.ok(button(node, "Direct"));
 });
 
+test("F6: the status line shows the step being rendered, then about how long the rest takes", async () => {
+  status = { ...status, approved: 1, pending: 0, per_window: 40 };
+  await refresh();
+  assert.match(text(node), /about 40 s a window, 1 min 20 s for the other 2/);
+  await click(button(node, "Approve"));
+  const before = node._gwd.strip.children.map((c) => c);
+  api.emit("geiru_window_director.progress", { run: "take1", window: 2, of: 3, step: 3, steps: 8, elapsed: 12.4 });
+  await settle();
+  assert.match(text(node), /window 2: step 3 of 8, 12 s/);
+  // only the line changes, the squares are the same ones: a hover preview keeps playing
+  assert.ok(before.length === 3 && node._gwd.strip.children.every((c, i) => c === before[i]));
+  api.emit("geiru_window_director.progress", { run: "other", window: 1, of: 3, step: 1, steps: 8, elapsed: 1 });
+  await settle();
+  assert.match(text(node), /window 2: step 3 of 8/);
+  await finish({ approved: 1, pending: 2, per_window: 42, msg: "window 2 of 3 ready to look at" });
+  assert.doesNotMatch(text(node), /step 3 of 8/);
+  assert.match(text(node), /ready to look at · about 42 s a window, 42 s for the other 1/);
+});
+
+test("F6: the blend's steps", async () => {
+  status = { ...status, approved: 2, pending: 3 };
+  await refresh();
+  await click(button(node, "Blend all"));
+  api.emit("geiru_window_director.progress", { run: "take1", window: 0, of: 3, step: 2, steps: 4, elapsed: 75 });
+  await settle();
+  assert.match(text(node), /blend: step 2 of 4, 1 min 15 s/);
+});
+
 test("Reset asks first", async () => {
   dialogs.answer = false;
   await click(button(node, "Reset"));
