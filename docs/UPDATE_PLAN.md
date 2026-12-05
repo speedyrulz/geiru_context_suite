@@ -271,11 +271,13 @@ Order: R1, then R2 as a separate step, then R3, R4, R6, R7.
 
 ### Phase 4: Features → 1.3.0
 Small ones first (F1, F3, F5, F6, F7), then F2 and F4, then F8 if wanted.
-- **Status:** F1, F2, F3, F4, F6 and F7 done in 1.3.0 (see `CHANGELOG.md`). F5 was done in 1.1.25, with B7. F8 (Geiru Join Clips, size L) is not started: waiting on a decision.
+- **Status:** F1, F2, F3, F4, F6 and F7 done in 1.3.0 (see `CHANGELOG.md`). F5 was done in 1.1.25, with B7. F8 (Geiru Join Clips) done in 1.4.0.
   - F2 keeps versions in `versions/window_NNN/vK/` (the window's files under their own names, plus `info.json`), not as `window_007.v2.pt` next to the window, so a version's later steps and previews stay together and Branch, Rewind and Reset handle them with the window. Versions are hard links, so keeping one costs nothing until the window is made again.
   - F2 keeps the windows after a restored window only when both versions hand them the same frames. Each save gets a random `handoff` id that Replace carries over (it keeps the frames handed on) and every other press renews.
   - F4 counts a file shared by several takes (Branch's hard links) once, and says what deleting a take frees.
   - Checked by unit tests (stub and real ComfyUI), JS tests against a fake frontend, and a pass in the real ComfyUI frontend 1.60.3 over takes made on disk. Not checked on a GPU.
+  - F8 decodes with ComfyUI's own VAE Decode and VAE Decode Audio, one clip at a time, and writes H.264 + AAC with PyAV (a ComfyUI requirement) straight to the file. The sound of each clip is cut by the whole video's timeline (`round(frame × sample rate / fps)`), so rounding never adds up along a chain. Its cross-fade uses the sound the cut removes, so the length stays exact. Chains with Geiru Anchoring or odd/even shots are left to `sane_clown_combiner`, since they're cut differently.
+  - F8 was checked by unit tests (fake VAEs, real H.264 files read back), and on the CPU with the real H3 VAEs. A 90-frame marked video with a sound sweep was cut into three clips (overlap 39), each encoded and saved as a chain, then joined. The result was every source frame, in order, with 120000 samples of sound. Every clip's sound sat at the same 4 ms the audio VAE alone gives (the join adds no offset), with no step at the joins, and memory was flat from clip to clip. It also ran from ComfyUI's Run in the real frontend, with the video preview on the node. Not checked on a GPU.
 
 ---
 

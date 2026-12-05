@@ -5,3 +5,4 @@ pillow
 safetensors
 aiohttp
 pytest>=8
+av

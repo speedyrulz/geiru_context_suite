@@ -46,6 +46,7 @@ Most important first. Everything is under the **Geiru Context Suite** category.
 | **Geiru Save Latent** | Saves a clip's latent (video + audio) so the next clip can continue from it. A copy of nikodemon's Motion Context Save Latent. |
 | **Geiru Load Latent** | Loads the previous clip's latent. A copy of nikodemon's Motion Context Load Latent. |
 | **Geiru Context Trim** | Cuts the overlap off each decoded clip (picture and sound) so the clips join back to back. |
+| **Geiru Join Clips** | Joins a whole chain into one video file, cut like Context Trim, one clip at a time. |
 
 ## Degradation protection (one switch)
 
@@ -78,7 +79,7 @@ Copies the previous shot's real latents into the start of this shot and masks th
 
 **Checked before the render:** Context and Anchoring warn (in the console and as a pop-up) when the held audio would start off the grid, and when a Geiru Context Trim in the same workflow has an `overlap_frames` or `drop_last` that won't join the clips cleanly.
 
-**Joining:** with 39 / `drop_last` 17, the new shot's frames 0-21 are exact copies of the previous shot's 153-174. Either cut the last 39 frames off every clip except the last, or cut the last 17 off each clip and the first 22 off the next. [Seamless Video Combiner](https://github.com/roycho87/workflows/blob/main/workflows/seamless_video_combiner/clussy_origin_story.json) does it for you, sound included.
+**Joining:** with 39 / `drop_last` 17, the new shot's frames 0-21 are exact copies of the previous shot's 153-174. Either cut the last 39 frames off every clip except the last, or cut the last 17 off each clip and the first 22 off the next. [Geiru Join Clips](#geiru-join-clips) does it for you once the chain is done, sound included, and so does [Seamless Video Combiner](https://github.com/roycho87/workflows/blob/main/workflows/seamless_video_combiner/clussy_origin_story.json).
 
 ## Geiru Keystone
 
@@ -227,6 +228,31 @@ Copies of the Save Latent and Load Latent nodes from **NikoDemon80**'s [ComfyUI-
 
 Goes between the decode and the video save. With `overlap_frames` 39 and `drop_last` 17 (the same as Geiru Context), it cuts the held 22 frames off the front of every clip but the first, and 17 off the end of every clip but the last, so the saved clips join back to back. Sound is cut to match. Connect the Shot Counter's `shot_number` and set `first_shot` / `last_shot` so the first and last clips keep their ends. When the chain runs until Stop, leave `last_shot` at 0 (the default): every clip's end is cut, and `tail_images` / `tail_audio` hold the cut 17 frames. Save the latest one and add it after the final clip once the chain stops. The sound trimming follows the Trim node in nikodemon's Motion Context.
 
+## Geiru Join Clips
+
+Joins a finished chain into one video file. It reads the clips one at a time, cuts each like Context Trim (the first keeps its front, the last its end) and writes it straight into the file, so a long chain doesn't need the RAM for every frame. Replaces the `sane_clown_combiner` workflow.
+
+```
+VAE Loader (H3 video VAE) ─ vae ──────┐
+VAE Loader (H3 audio VAE) ─ audio_vae ┴─ Geiru Join Clips → output/geiru_joined/joined_00001_.mp4
+```
+
+| Setting | Meaning |
+|---|---|
+| `clips` | The chain under ComfyUI's output folder: Geiru Save Latent's `filename_prefix` (e.g. `h3_ref2va/clip`), or the video save node's. Only the folder is enough when its clips all have one name. |
+| `source` | **latents** (default, best): the Save Latent files, decoded here with the chain's VAEs. Every clip is whole, the final clip's end too, and the video is compressed only once. **videos**: saved clip videos not cut yet, cut here. **trimmed videos**: saved clip videos already cut by Context Trim, joined as they are. |
+| `overlap_frames` / `drop_last` | The same as Geiru Context and Context Trim (39 / 17). |
+| `fps` | The chain's frame rate (latents). Videos use their own. |
+| `first_clip` / `last_clip` | Join only part of the chain: the numbers in the file names. 0 = from the first / to the last there. |
+| `audio_blend_ms` | Cross-fades the sound over this long at each join so it doesn't click (default 40). The fade is made from the sound the cut takes away, so the length and sync don't change. |
+| `filename_prefix`, `crf` | Where the video goes, and its H.264 quality (19; lower is better and bigger). |
+
+The sound is cut on the whole video's timeline, so it stays in sync however long the chain. Every clip must be the same size. ComfyUI's Cancel stops the join and removes the unfinished file.
+
+**Saved videos** are numbered by run, not by clip: a re-roll adds a file. Delete the re-rolls you didn't keep before joining, or join the latents, which are numbered by clip. A VHS folder has `clip_00001.mp4` and `clip_00001-audio.mp4` for each clip; the one with sound is used.
+
+**Not covered:** chains with Geiru Anchoring, or odd/even shots, cut differently. Use the `sane_clown_combiner` workflow for those.
+
 ## Example workflows
 
 Copies with plain names are in [Workflows with Boring Names](example_workflows/workflows_with_boring_names).
@@ -243,7 +269,8 @@ Copies with plain names are in [Workflows with Boring Names](example_workflows/w
 | Clown Control Freak | `hybrid_windows_window_director_3_windows` | Window Director, 3 windows. |
 | everyone_wants_a_piece_of_the_clown | `motion_context_chain_cntxt_and_anchors` | Context + Anchoring chain. |
 | withers_has_big_nattys | `static_vlog_odd_even_shots_cntxt_and_anchors` | Static vlog: odd shots fresh, even shots continue. |
-| sane_clown_combiner | `join_clips_into_one_video` | Joins 10 chain clips into one video. |
+| sane_clown_combiner | `join_clips_into_one_video` | Joins 10 chain clips into one video. For Context chains, [Geiru Join Clips](#geiru-join-clips) does it in one node. |
+| one_node_clown_combiner | `join_chain_with_geiru_join_clips` | [Geiru Join Clips](#geiru-join-clips): joins a whole Context chain from its Save Latent files, sound included. |
 
 **Chain examples:** load your pictures, write the prompt in **H3 Prompt IDE**, and press **Chain** (or **Run/Re-roll**) on Geiru Chain, not ComfyUI's Run. **Window Director examples:** start with **Run/Re-roll**; the READ ME note walks through it.
 

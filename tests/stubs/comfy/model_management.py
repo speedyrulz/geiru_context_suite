@@ -23,3 +23,22 @@ def get_torch_device():
 
 def is_oom(e):
     return isinstance(e, OOM_EXCEPTION) or "out of memory" in str(e).lower()
+
+
+class InterruptProcessingException(BaseException):
+    pass
+
+
+interrupt_processing = False
+
+
+def interrupt_current_processing(value=True):
+    global interrupt_processing
+    interrupt_processing = value
+
+
+def throw_exception_if_processing_interrupted():
+    global interrupt_processing
+    if interrupt_processing:
+        interrupt_processing = False
+        raise InterruptProcessingException()

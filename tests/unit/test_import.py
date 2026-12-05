@@ -7,7 +7,8 @@ import pytest
 from _harness import REPO, SERVER, load
 
 NODE_MODULES = ["nodes", "clown_chain", "clown_keyframe", "clown_context_noise", "keystone_attention",
-                "clown_hybrid_windows", "window_director", "geiru_latent_io", "geiru_context_trim"]
+                "clown_hybrid_windows", "window_director", "geiru_latent_io", "geiru_context_trim",
+                "geiru_join_clips"]
 
 ALL_NODES = {
     "H3ClownContextExperimental": "Geiru Context",
@@ -23,6 +24,7 @@ ALL_NODES = {
     "GeiruSaveLatent": "Geiru Save Latent",
     "GeiruLoadLatent": "Geiru Load Latent",
     "GeiruH3ContextTrimExperimental": "Geiru Context Trim",
+    "GeiruJoinClips": "Geiru Join Clips",
 }
 
 
