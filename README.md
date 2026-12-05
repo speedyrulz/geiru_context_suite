@@ -169,6 +169,8 @@ The strip shows one square per window (green = approved, yellow = ready, blue = 
 
 ![Window Director's strip: window 2 playing on hover](media/window_director_previews.png)
 
+**Earlier versions.** When a window is made again (Re-roll, Rewind, Replace), the one it replaces is kept as an earlier version, up to `versions_kept` of them per window. Click a window in the strip to see its earlier versions under the strip; hover over one to play it, click it to put it back. The window there now becomes an earlier version in turn, so this can be undone, and nothing is rendered. A version set aside by Replace hands the next window the same frames, so the windows after it are kept; any other was followed by windows made on something else, so they're dropped, as after a Rewind. Branch takes the earlier versions along.
+
 | Setting | Meaning |
 |---|---|
 | `run_name` | Each name keeps its own windows in `output/geiru_window_director/<run_name>/`. |
@@ -177,6 +179,7 @@ The strip shows one square per window (green = approved, yellow = ready, blue = 
 | `bypass_blend` | Join the windows as approved, no blend. Use with `finished_handoff` on. |
 | `preview` | **this window** or **all windows so far**, for the live preview. |
 | `blend_when_done` | On: Direct also presses Blend all (or Join all) once every window is made, for a take that runs to the end on its own. |
+| `versions_kept` | How many earlier versions of each window to keep (default 3, 0 = none). Each one is a window's worth of disk. |
 
 You can change a window's prompt and the protection settings between windows. Changing a 🎈 setting stops the run: set it back or press Reset.
 

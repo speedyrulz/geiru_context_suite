@@ -427,7 +427,8 @@ def test_thumbs_and_status(out_dirs):
     meta = {"total": 4, "approved": 2, "pending": 3, "sig": {"shapes": [[1, 24, 72, 4, 6]]}}
     st = wd._status(meta, "take1", "hi")
     assert st == {"run": "take1", "total": 4, "approved": 2, "pending": 3, "all_made": False, "blended": False,
-                  "joined": False, "msg": "hi", "thumbs": wd._thumbs(d), "aspect": 1.5, "per_window": None}
+                  "joined": False, "msg": "hi", "thumbs": wd._thumbs(d), "aspect": 1.5, "per_window": None,
+                  "versions": {}}
     assert wd._status({"total": 2, "approved": 2}, "take1")["all_made"] is True
     assert wd._status(None, "new")["total"] == 0
 
@@ -610,7 +611,7 @@ def test_director_node_needs_hybrid_windows():
     (m2,) = wd.GeiruWindowDirector().patch(m, "take2", 3, True, False, False, "bogus", "rewind")
     assert m2.model_options["geiru_window_director"] == {
         "run_name": "take2", "window": 3, "new_seed": True, "action": "rewind", "preview": wd.PREVIEWS[0],
-        "bypass_blend": False, "keep_late_steps": False}
+        "bypass_blend": False, "keep_late_steps": False, "versions_kept": 3}
     assert "geiru_window_director" not in m.model_options
     assert math.isnan(wd.GeiruWindowDirector.IS_CHANGED())
     # F3: blend_when_done is for the buttons only (an optional input, so saved workflows keep their values)
@@ -621,11 +622,12 @@ def test_director_node_needs_hybrid_windows():
 
 # ---------------------------------------------------------------- Window Director: a take, end to end
 
-def _take(fail=False, marks=None):
-    """The pieces of a Hybrid Windows pass that run_directed uses: 9 video latents in 3 windows, switch_step at
-    the last step (no finishing pass). Each render fills its window with the next value from marks."""
-    shapes = [torch.Size([1, 24, 9, 2, 2])]
-    windows = [[0, 1, 2, 3, 4], [3, 4, 5, 6], [5, 6, 7, 8]]
+def _take(fail=False, marks=None, windows=None):
+    """The pieces of a Hybrid Windows pass that run_directed uses: 9 video latents in 3 windows (or the windows
+    given), switch_step at the last step (no finishing pass). Each render fills its window with the next value
+    from marks."""
+    windows = windows or [[0, 1, 2, 3, 4], [3, 4, 5, 6], [5, 6, 7, 8]]
+    shapes = [torch.Size([1, 24, max(max(w) for w in windows) + 1, 2, 2])]
     marks = marks if marks is not None else iter(range(1, 100))
 
     def run_win(a, b, wi, st, slot, key):
@@ -834,3 +836,166 @@ def test_blend_all_from_a_later_step(out_dirs, fmt):
     sk = float(api["sigmas"][3])                    # the blend's starting noise: st / sigma (the latent is all 0)
     assert torch.allclose(out[0, 0, :, 0, 0], torch.tensor([10.0] * 5 + [20.0] * 2 + [30.0] * 2) / sk)
     assert wd._read_meta(d)["blended"] is True
+
+
+# ---------------------------------------------------------------- Window Director: earlier versions (F2)
+
+WIDE = [[0, 1, 2, 3, 4], [3, 4, 5, 6, 7], [6, 7, 8, 9, 10]]     # window 2 has a frame of its own (5)
+
+
+def _press(action, value, window=1, keep=2, run="take1", fail=False, windows=None):
+    """One button press on a 3-window take; the window it makes is filled with `value`."""
+    api, state = _take(fail=fail, marks=iter([value] * 4), windows=windows)
+    return wd.run_directed({"run_name": run, "action": action, "window": window, "new_seed": True,
+                            "versions_kept": keep}, api, state)
+
+
+def _value(folder, t):
+    return float(wd._read_window(folder, t)["preview"][0].flatten()[0])
+
+
+def _version_value(folder, t, v):
+    w = torch.load(os.path.join(wd._versions_dir(folder, t), f"v{v}", f"window_{t:03d}.pt"), weights_only=True)
+    return float(w["preview"][0].flatten()[0])
+
+
+def _restore(t, v, run="take1", headers=SAME_ORIGIN):
+    return call(route("POST", "/geiru_window_director/restore"),
+                FakeRequest("POST", headers=headers, body={"run": run, "t": t, "v": v}))
+
+
+def test_rerolls_keep_the_newest_earlier_versions(out_dirs):
+    d = wd._run_dir("take1")
+    _press("approve", 1)
+    for value in (2, 3, 4):
+        _press("reroll", value)
+    assert _value(d, 1) == 4
+    assert [v for v, _ in wd._list_versions(d, 1)] == [2, 3]          # versions_kept 2: version 1 is gone
+    assert [_version_value(d, 1, v) for v in (2, 3)] == [2, 3]
+    assert sorted(os.listdir(os.path.join(wd._versions_dir(d, 1), "v3"))) == [
+        "info.json", "window_001.pt", "window_001_thumb.png", "window_001_thumb.webp"]
+    info = wd._list_versions(d, 1)[-1][1]
+    assert info["why"] == "re-roll" and info["settings"]["reroll"] == 2 and info["handoff"]
+    status = wd._status(wd._read_meta(d), "take1")
+    assert [(r["v"], r["why"], r["reroll"], r["keeps_later"]) for r in status["versions"]["1"]] == [
+        (3, "re-roll", 2, False), (2, "re-roll", 1, False)]
+
+
+def test_no_versions_kept_with_versions_kept_0(out_dirs):
+    d = wd._run_dir("take1")
+    _press("approve", 1, keep=0)
+    _press("reroll", 2, keep=0)
+    assert not os.path.exists(os.path.join(d, wd.VERSIONS))
+    assert wd._status(wd._read_meta(d), "take1")["versions"] == {}
+
+
+def test_a_cancelled_reroll_keeps_no_version(out_dirs):
+    d = wd._run_dir("take1")
+    _press("approve", 1)
+    with pytest.raises(_Cancelled):
+        _press("reroll", 2, fail=True)
+    assert wd._list_versions(d, 1) == [] and _value(d, 1) == 1
+
+
+def test_restore_a_reroll_and_undo_it(out_dirs):
+    d = wd._run_dir("take1")
+    _press("approve", 1)
+    _press("reroll", 2)
+    status, body = _restore(1, 1)
+    assert status == 200 and body["msg"] == "window 1: version 1 put back"
+    assert _value(d, 1) == 1 and body["pending"] == 1
+    assert [(r["v"], r["why"]) for r in body["versions"]["1"]] == [(2, "restore")]
+    assert SERVER.sent[-1] == (wd.EVENT, body)                         # other tabs on the take see it too
+    assert _restore(1, 2)[0] == 200 and _value(d, 1) == 2              # and back again
+    assert wd._read_meta(d)["window_settings"]["1"]["reroll"] == 1
+
+
+def test_restore_drops_the_windows_made_on_the_other_version(out_dirs):
+    d = wd._run_dir("take1")
+    _press("approve", 1)
+    _press("reroll", 2)                     # window 1, version 1 = the first try
+    _press("approve", 3)
+    _press("approve", 4)                    # windows 2 and 3 are made on the second try of window 1
+    status, body = _restore(1, 1)
+    assert status == 200 and "windows 2-3 were made on the other one and are dropped" in body["msg"]
+    assert _windows(d) == ["window_001.pt"] and (body["approved"], body["pending"]) == (0, 1)
+    assert _value(d, 1) == 1
+
+
+def test_restore_after_replace_keeps_the_later_windows(out_dirs):
+    """Replace keeps the frames a window hands to the next one, so its earlier version fits the later windows."""
+    d = wd._run_dir("take1")
+    for value in (1, 2, 3, 3):
+        _press("approve", value, windows=WIDE)            # the 4th press: every window made
+    _press("replace", 7, window=2, windows=WIDE)
+    meta = wd._read_meta(d)
+    rows = wd._status(meta, "take1")["versions"]["2"]
+    assert [(r["v"], r["why"], r["keeps_later"]) for r in rows] == [(1, "replace", True)]
+    status, body = _restore(2, 1)
+    assert status == 200 and "it hands windows 3-3 the same frames, so they're kept" in body["msg"]
+    assert _windows(d) == ["window_001.pt", "window_002.pt", "window_003.pt"]
+    assert (body["approved"], body["pending"]) == (3, 0) and _value(d, 2) == 2
+
+
+def test_restore_of_a_blended_take_asks_for_the_blend_again(out_dirs):
+    d = wd._run_dir("take1")
+    for value in (1, 2, 3, 3):
+        _press("approve", value, windows=WIDE)
+    _press("replace", 7, window=2, windows=WIDE)
+    meta = wd._read_meta(d)
+    meta["blended"] = True
+    wd._write_meta(d, meta)
+    status, body = _restore(2, 1)
+    assert body["msg"].endswith("- Blend all again") and body["blended"] is False
+
+
+def test_rewind_drops_the_later_windows_versions(out_dirs):
+    d = wd._run_dir("take1")
+    _press("approve", 1)
+    _press("approve", 2)
+    _press("reroll", 3)                     # window 2 now has an earlier version
+    _press("rewind", 4, window=1)           # window 1 made again: window 2 and its versions go
+    assert _windows(d) == ["window_001.pt"]
+    assert sorted(os.listdir(os.path.join(d, wd.VERSIONS))) == ["window_001"]
+
+
+@pytest.mark.parametrize("body, error", [
+    ({"run": "take1", "t": 1}, "say which window"),
+    ({"run": "take1", "t": "x", "v": 1}, "say which window"),
+    ({"run": "take1", "t": 1, "v": 9}, "window 1 has no earlier version 9"),
+    ({"run": "take1", "t": 3, "v": 1}, "window 3 of 'take1' isn't made"),
+    ({"run": "nope", "t": 1, "v": 1}, "window 1 of 'nope' isn't made"),
+])
+def test_restore_refuses(out_dirs, body, error):
+    _press("approve", 1)
+    _press("reroll", 2)
+    status, out = call(route("POST", "/geiru_window_director/restore"),
+                       FakeRequest("POST", headers=SAME_ORIGIN, body=body))
+    assert status == 400 and error in out["error"]
+    assert _value(wd._run_dir("take1"), 1) == 2
+
+
+def test_restore_refuses_other_sites(out_dirs):
+    _press("approve", 1)
+    _press("reroll", 2)
+    assert _restore(1, 1, headers={"Host": "192.168.1.20:8188", "Origin": "http://evil.example"})[0] == 403
+    assert _value(wd._run_dir("take1"), 1) == 2
+
+
+def test_version_previews_are_served(out_dirs):
+    _press("approve", 1)
+    _press("reroll", 2)
+    get = route("GET", "/geiru_window_director/thumb")
+    assert call(get, FakeRequest("GET", query={"run": "take1", "t": "1", "ver": "1", "kind": "webp"}))[0] == 200
+    assert call(get, FakeRequest("GET", query={"run": "take1", "t": "1", "ver": "2"}))[0] == 404
+    assert call(get, FakeRequest("GET", query={"run": "take1", "t": "1", "ver": "../x"}))[0] == 400
+
+
+def test_branch_takes_the_versions_along(out_dirs):
+    _press("approve", 1)
+    _press("reroll", 2)
+    wd._branch("take1", "copy")
+    b = wd._run_dir("copy", make=False)
+    assert [v for v, _ in wd._list_versions(b, 1)] == [1]
+    assert _restore(1, 1, run="copy")[0] == 200 and _value(b, 1) == 1
+    assert _value(wd._run_dir("take1"), 1) == 2                       # the original take is as it was

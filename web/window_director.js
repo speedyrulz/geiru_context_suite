@@ -32,6 +32,11 @@ const CSS = `
 .gwd-sq.th.ok{border-color:#66bb6a;}
 .gwd-sq.th.cur{border-color:#ffca28;}
 .gwd-sq.th.run{border-color:#5c8dd6;}
+.gwd-vers{display:flex;flex-wrap:wrap;align-items:center;gap:3px;font-size:11px;opacity:.9;}
+.gwd-vers:empty{display:none;}
+.gwd-ver{height:30px;min-width:30px;border-radius:3px;border:2px solid #555;background:#2a2a2a center/cover;cursor:pointer;box-sizing:border-box;font-size:10px;color:#fff;text-shadow:0 0 3px #000,0 0 2px #000;padding:1px 3px;}
+.gwd-ver:hover{border-color:#ddd;}
+.gwd-ver.off{opacity:.4;cursor:default;}
 .gwd-pop{position:fixed;z-index:10000;pointer-events:none;border:2px solid #555;border-radius:4px;background:#111;box-shadow:0 4px 14px rgba(0,0,0,.6);}
 .gwd-pop img{display:block;width:256px;height:auto;}
 .gwd-pop div{font:11px sans-serif;color:#ddd;padding:2px 4px;}
@@ -108,23 +113,24 @@ async function branch(node) {
   } catch (err) {
     msg = "couldn't copy it - is ComfyUI running?";
   }
-  g.status = { ...(g.status || {}), msg };
+  g.status = { ...(g.status || {}), msg, error: true };     // shown even on a blended take
   paint(node);
 }
 
 // little previews: each made window's square shows its first frame, and hovering plays the window
-const thumbURL = (node, i, kind, v) =>
-  api.apiURL(`/geiru_window_director/thumb?run=${encodeURIComponent(runName(node))}&t=${i}&kind=${kind}&v=${v}`);
+const thumbURL = (node, i, kind, v, ver) =>
+  api.apiURL(`/geiru_window_director/thumb?run=${encodeURIComponent(runName(node))}&t=${i}&kind=${kind}&v=${v}`
+             + (ver ? `&ver=${ver}` : ""));
 let pop = null;
 function hidePop() { if (pop) { pop.remove(); pop = null; } }
-function showPop(node, i, v, e) {
+function showPop(node, i, v, e, ver) {
   hidePop();
   pop = document.createElement("div");
   pop.className = "gwd-pop";
   const img = document.createElement("img");
-  img.src = thumbURL(node, i, "webp", v);
+  img.src = thumbURL(node, i, "webp", v, ver);
   const cap = document.createElement("div");
-  cap.textContent = `window ${i} (rough preview)`;
+  cap.textContent = ver ? `window ${i}, earlier version ${ver} (rough preview)` : `window ${i} (rough preview)`;
   pop.append(img, cap);
   document.body.appendChild(pop);
   movePop(e);
@@ -163,7 +169,7 @@ function statusLine(node) {
   const p = g.awaiting ? g.progress : null;
   if (p && p.steps) {
     txt += ` · ${p.window ? `window ${p.window}` : "blend"}: step ${p.step} of ${p.steps}, ${secs(p.elapsed || 0)}`;
-  } else if (s.msg && !s.blended) {
+  } else if (s.msg && (!s.blended || s.error)) {
     txt += ` · ${s.msg}`;
   }
   const left = total - made;
@@ -171,6 +177,79 @@ function statusLine(node) {
     txt += ` · about ${secs(s.per_window)} a window, ${secs(s.per_window * left)} for the other ${left}`;
   }
   return txt;
+}
+
+// earlier versions of a window: put one back (the window there now becomes an earlier version, so it can be undone)
+function clock(t) {
+  if (!t) return "";
+  const d = new Date(t * 1000);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+function versionTip(t, ver) {
+  const why = ver.why ? ` by a ${ver.why}` : "";
+  return `window ${t}, version ${ver.v}: set aside${why}${ver.saved ? ` at ${clock(ver.saved)}` : ""}`
+         + (ver.reroll != null ? ` (re-roll ${ver.reroll})` : "") + " · hover to play it, click to put it back";
+}
+async function restore(node, t, ver) {
+  const g = node._gwd;
+  if (g.awaiting) return;
+  const s = g.status || {};
+  const made = Math.max(s.approved | 0, s.pending | 0);
+  let q = `Put back version ${ver.v} of window ${t}? The window there now is kept as an earlier version, so this can be undone.`;
+  if (made > t) {
+    q += ver.keeps_later ? ` Windows ${t + 1}–${made} are kept: it hands them the same frames.`
+                         : ` Windows ${t + 1}–${made} were made on the window there now, so they are dropped.`;
+  }
+  if (s.blended) q += " Blend all needs pressing again afterwards.";
+  if (!confirm(q)) return;
+  let msg;
+  try {
+    const r = await api.fetchApi("/geiru_window_director/restore", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ run: runName(node), t, v: ver.v }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (r.ok && j.run) { g.directing = false; g.status = j; paint(node); return; }
+    msg = j.error || `couldn't put it back (${r.status})`;
+  } catch (err) {
+    msg = "couldn't put it back - is ComfyUI running?";
+  }
+  g.status = { ...(g.status || {}), msg, error: true };     // shown even on a blended take
+  paint(node);
+}
+
+// the row under the strip: the selected window's earlier versions, newest first
+function paintVersions(node, sel) {
+  const g = node._gwd;
+  const vers = g.status?.versions || {};
+  g.vers.innerHTML = "";
+  const mine = vers[String(sel)] || [];
+  if (!mine.length) {
+    const others = Object.keys(vers).filter((k) => vers[k]?.length).map(Number).sort((a, b) => a - b);
+    if (others.length) {
+      const hint = document.createElement("span");
+      hint.textContent = `Earlier versions of window${others.length > 1 ? "s" : ""} ${others.join(", ")}: `
+                         + "click it in the strip to see them.";
+      g.vers.appendChild(hint);
+    }
+    return;
+  }
+  const label = document.createElement("span");
+  label.textContent = `Window ${sel} before:`;
+  g.vers.appendChild(label);
+  const busy = !!g.awaiting;
+  for (const ver of mine) {
+    const b = document.createElement("div");
+    b.className = "gwd-ver" + (busy ? " off" : "");
+    b.textContent = `v${ver.v}`;
+    b.style.backgroundImage = `url("${thumbURL(node, sel, "png", ver.saved || 0, ver.v)}")`;
+    b.title = busy ? `window ${sel}, version ${ver.v} · not while a window is rendering` : versionTip(sel, ver);
+    b.onmouseenter = (e) => showPop(node, sel, ver.saved || 0, e, ver.v);
+    b.onmousemove = movePop;
+    b.onmouseleave = hidePop;
+    b.onclick = (e) => { e.stopPropagation(); if (!node._gwd.awaiting) restore(node, sel, ver); };
+    g.vers.appendChild(b);
+  }
 }
 
 function paint(node) {
@@ -208,8 +287,10 @@ function paint(node) {
         sq.onmousemove = movePop;
         sq.onmouseleave = hidePop;
       }
+      const nv = ((s.versions || {})[String(i)] || []).length;
       sq.title = (run ? `window ${i}: rendering` : i <= approved ? `window ${i}: approved` : (i === pending ? `window ${i}: ready to look at` : `window ${i}: not made yet`))
-                 + (i <= made ? " · click to select it for Rewind or Replace" : "");
+                 + (i <= made ? " · click to select it for Rewind or Replace" : "")
+                 + (nv && i <= made ? ` · ${nv} earlier version${nv > 1 ? "s" : ""} (under the strip)` : "");
       sq.onclick = (e) => {
         e.stopPropagation();
         if (i > made) return;            // can only rewind to a window that exists
@@ -221,6 +302,7 @@ function paint(node) {
       g.strip.appendChild(sq);
     }
   }
+  paintVersions(node, sel);
   g.meta.textContent = statusLine(node);
   const busy = !!g.awaiting;
   g.approve.disabled = busy || (total && made >= total && approved >= total);
@@ -427,14 +509,16 @@ app.registerExtension({
       meta.className = "gwd-meta";
       const strip = document.createElement("div");
       strip.className = "gwd-strip";
-      root.append(...rows, meta, strip);
+      const vers = document.createElement("div");
+      vers.className = "gwd-vers";
+      root.append(...rows, meta, strip, vers);
       swallow(root);
       const dom = this.addDOMWidget("window_director", "GEIRU_WINDOW_DIRECTOR", root, {
         serialize: false,
         getMinHeight: () => contentHeight(root) ?? 150,
       });
       dom.computeSize = (width) => [width, contentHeight(root) ?? 150];
-      this._gwd = { root, status: null, awaiting: false, directing: false, meta, strip, approve, reroll, rewind, replace, direct, blend, branch: branchB, reset };
+      this._gwd = { root, status: null, awaiting: false, directing: false, meta, strip, vers, approve, reroll, rewind, replace, direct, blend, branch: branchB, reset };
       approve.onclick = (e) => { e.stopPropagation(); this._gwd.directing = false; press(this, "approve"); };
       reroll.onclick = (e) => { e.stopPropagation(); this._gwd.directing = false; press(this, "reroll"); };
       rewind.onclick = (e) => { e.stopPropagation(); this._gwd.directing = false; press(this, "rewind"); };

@@ -225,3 +225,86 @@ test("B12: another prompt finishing, or another tab's Cancel, doesn't free the b
   await finish({ pending: 1 });
   assert.equal(busy(), false);
 });
+
+// ---------------------------------------------------------------- F2: earlier versions of a window
+
+const VERS = {
+  2: [{ v: 2, saved: 1700000300, why: "re-roll", reroll: 1, keeps_later: false },
+      { v: 1, saved: 1700000200, why: "re-roll", reroll: 0, keeps_later: true }],
+  3: [{ v: 1, saved: 1700000100, why: "rewind", reroll: 0, keeps_later: false }],
+};
+const versions = () => node._gwd.vers.children.filter((c) => c.className.startsWith("gwd-ver"));
+
+async function select(i) {
+  node._gwd.strip.children[i - 1].onclick({ stopPropagation() {} });
+  await settle();
+}
+
+test("F2: the selected window's earlier versions show under the strip, newest first", async () => {
+  status = { ...status, approved: 2, pending: 3, thumbs: { 1: 5, 2: 6, 3: 7 }, versions: VERS };
+  await refresh();
+  assert.equal(versions().length, 0);                     // window 1 is selected: it has none
+  assert.match(text(node), /Earlier versions of windows 2, 3: click it in the strip/);
+  assert.match(node._gwd.strip.children[1].title, /2 earlier versions/);
+  await select(2);
+  assert.deepEqual(versions().map((b) => b.textContent), ["v2", "v1"]);
+  assert.match(versions()[0].style.backgroundImage, /t=2&kind=png&v=1700000300&ver=2/);
+  assert.match(versions()[0].title, /version 2: set aside by a re-roll at \d\d:\d\d \(re-roll 1\) · hover to play it, click to put it back/);
+  versions()[1].onmouseenter({ clientX: 0, clientY: 0 });
+  const pop = document.body.children.at(-1);
+  assert.match(pop.children[0].src, /t=2&kind=webp&v=1700000200&ver=1/);
+  assert.match(pop.children[1].textContent, /earlier version 1/);
+});
+
+test("F2: clicking a version asks first, says what happens to the later windows, then puts it back", async () => {
+  status = { ...status, approved: 2, pending: 3, thumbs: { 1: 5, 2: 6, 3: 7 }, versions: VERS };
+  api.routes["/geiru_window_director/restore"] = (body) =>
+    [200, { ...status, approved: 1, pending: 2, versions: {}, msg: `window ${body.t}: version ${body.v} put back` }];
+  await refresh();
+  await select(2);
+  dialogs.answer = false;
+  await click(versions()[0]);
+  assert.match(dialogs.confirm.at(-1), /Put back version 2 of window 2\? .* can be undone\. Windows 3–3 were made on the window there now, so they are dropped\./);
+  assert.equal(api.posted.filter(([p]) => p === "/geiru_window_director/restore").length, 0);
+  await click(versions()[1]);
+  assert.match(dialogs.confirm.at(-1), /Windows 3–3 are kept: it hands them the same frames\./);
+  dialogs.answer = true;
+  await click(versions()[0]);
+  assert.deepEqual(api.posted.at(-1), ["/geiru_window_director/restore", { run: "take1", t: 2, v: 2 }]);
+  assert.match(text(node), /window 2: version 2 put back/);
+  assert.equal(versions().length, 0);
+  assert.equal(app.queued, 0);                            // nothing is rendered
+});
+
+test("F2: a blended take says Blend all is needed again; the server's no is shown", async () => {
+  status = { ...status, approved: 3, pending: 0, blended: true, thumbs: { 1: 5, 2: 6, 3: 7 }, versions: VERS };
+  api.routes["/geiru_window_director/restore"] = () => [400, { error: "window 3 has no earlier version 1" }];
+  await refresh();
+  await select(3);
+  await click(versions()[0]);
+  assert.match(dialogs.confirm.at(-1), /Blend all needs pressing again afterwards/);
+  assert.doesNotMatch(dialogs.confirm.at(-1), /Windows 4/);          // the last window: none after it
+  assert.match(text(node), /no earlier version 1/);
+});
+
+test("F2: no putting a version back while a window is rendering", async () => {
+  status = { ...status, approved: 2, pending: 3, thumbs: { 1: 5, 2: 6, 3: 7 }, versions: VERS };
+  api.routes["/geiru_window_director/restore"] = () => [200, status];
+  await refresh();
+  await select(2);
+  await click(button(node, "Run/Re-roll"));
+  assert.ok(versions().every((b) => b.className.includes("off")));
+  const asked = dialogs.confirm.length;
+  await click(versions()[0]);
+  assert.equal(dialogs.confirm.length, asked);
+  assert.equal(api.posted.filter(([p]) => p === "/geiru_window_director/restore").length, 0);
+});
+
+test("F1: a Branch the server turns down on a blended take still says why", async () => {
+  status = { ...status, approved: 3, pending: 0, blended: true };
+  api.routes["/geiru_window_director/branch"] = () => [400, { error: "'take1_b' already exists - pick another name" }];
+  await refresh();
+  dialogs.text = "take1_b";
+  await click(button(node, "Branch"));
+  assert.match(text(node), /All 3 windows blended\. · 'take1_b' already exists/);
+});
